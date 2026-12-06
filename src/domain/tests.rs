@@ -1,0 +1,186 @@
+use super::*;
+
+#[test]
+fn task_brief_denies_unknown_fields_and_validates_paths() {
+    let bad_json = r#"{
+        "schema_version": 1,
+        "repo_id": "orch-pilot",
+        "kind": "fix",
+        "access": "write",
+        "objective": "test",
+        "model": "gpt-4o"
+    }"#;
+    assert!(serde_json::from_str::<TaskBrief>(bad_json).is_err());
+
+    let valid_json = r#"{
+        "schema_version": 1,
+        "repo_id": "orch-pilot",
+        "kind": "fix",
+        "access": "write",
+        "objective": "test",
+        "context_files": ["docs/a.md"],
+        "allowed_globs": ["src/**"],
+        "forbidden_paths": [".git/**"],
+        "checks": ["rust_fmt"]
+    }"#;
+    let brief: TaskBrief = serde_json::from_str(valid_json).unwrap();
+    assert!(brief.validate().is_ok());
+}
+
+#[test]
+fn task_brief_rejects_dot_and_dotdot_path_segments() {
+    for bad in [
+        "../secret.txt",
+        "src/../main.rs",
+        "./src/lib.rs",
+        "src/./lib.rs",
+    ] {
+        let mut brief = TaskBrief {
+            schema_version: 1,
+            repo_id: "orch-pilot".to_owned(),
+            kind: "fix".to_owned(),
+            access: Access::Write,
+            objective: "test".to_owned(),
+            context_files: vec![bad.to_owned()],
+            allowed_globs: vec![],
+            forbidden_paths: vec![],
+            checks: vec![],
+            upstream_artifacts: BTreeMap::new(),
+            attempt_timeout_s: None,
+            task_deadline_s: None,
+            interaction_policy: None,
+            second_review: None,
+            request_id: None,
+        };
+        assert!(
+            brief.validate().is_err(),
+            "context_files should reject {bad}"
+        );
+
+        brief.context_files.clear();
+        brief.allowed_globs = vec![bad.to_owned()];
+        assert!(
+            brief.validate().is_err(),
+            "allowed_globs should reject {bad}"
+        );
+
+        brief.allowed_globs.clear();
+        brief.forbidden_paths = vec![bad.to_owned()];
+        assert!(
+            brief.validate().is_err(),
+            "forbidden_paths should reject {bad}"
+        );
+    }
+}
+
+#[test]
+fn execution_and_finalize_state_transitions() {
+    use ExecutionState::*;
+    assert!(can_transition_execution(Queued, Running));
+    assert!(can_transition_execution(Running, Verifying));
+    assert!(can_transition_execution(Verifying, Reviewing));
+    assert!(can_transition_execution(Reviewing, Ready));
+    assert!(!can_transition_execution(Ready, Running));
+    assert!(!can_transition_execution(Queued, Ready));
+
+    assert!(can_transition_finalize(
+        FinalizeState::Pending,
+        FinalizeState::Merging,
+        Ready
+    ));
+    assert!(!can_transition_finalize(
+        FinalizeState::Pending,
+        FinalizeState::Merging,
+        NeedsBrain
+    ));
+    assert!(can_transition_finalize(
+        FinalizeState::Pending,
+        FinalizeState::Discarding,
+        Failed
+    ));
+}
+
+#[test]
+fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
+    let mut checks = BTreeMap::new();
+    for i in 0..100 {
+        checks.insert(
+            format!("check_{i:03}"),
+            "failed_with_a_very_long_diagnostic_string_to_overflow_3000_bytes".to_owned(),
+        );
+    }
+    let mut artifacts = BTreeMap::new();
+    for i in 0..40 {
+        artifacts.insert(
+            format!("artifact_{i:02}"),
+            format!("a_{i:02}_0123456789abcdef0123456789abcdef"),
+        );
+    }
+    let receipt = Receipt {
+        schema_version: 1,
+        id: "t_01".to_owned(),
+        execution_state: ExecutionState::NeedsBrain,
+        finalize_state: FinalizeState::Pending,
+        reason_code: "checks_failed".to_owned(),
+        event_seq: 42,
+        acceptance: Acceptance::Fail,
+        decision_token: Some("dec_01".to_owned()),
+        worker: Some(Worker::Sol),
+        quality_repairs: Some(2),
+        checks,
+        diff: Some(DiffSummary {
+            files: 3,
+            added: 42,
+            deleted: 7,
+            net_lines: 35,
+        }),
+        second_review: Some(ReviewSummary {
+            status: "pass".to_owned(),
+            worker: Some(Worker::Hydrogen),
+            trigger: Some("files_gte_3".to_owned()),
+            candidate_oid: Some("cand_01".to_owned()),
+        }),
+        artifacts,
+        truncated: false,
+    };
+
+    let bounded = receipt.to_bounded_json(RECEIPT_MAX_BYTES).unwrap();
+    assert!(bounded.len() <= RECEIPT_MAX_BYTES);
+    let parsed: Receipt = serde_json::from_str(&bounded).unwrap();
+    assert!(parsed.truncated);
+    assert_eq!(parsed.id, "t_01");
+    assert_eq!(parsed.decision_token.as_deref(), Some("dec_01"));
+    assert_eq!(parsed.execution_state, ExecutionState::NeedsBrain);
+}
+
+#[test]
+fn cli_exit_code_mapping() {
+    assert_eq!(
+        CliExitCode::for_execution_state(ExecutionState::Ready),
+        Some(CliExitCode::Ready)
+    );
+    assert_eq!(
+        CliExitCode::for_execution_state(ExecutionState::NeedsBrain),
+        Some(CliExitCode::NeedsBrain)
+    );
+    assert_eq!(
+        CliExitCode::for_execution_state(ExecutionState::Failed),
+        Some(CliExitCode::Failed)
+    );
+    assert_eq!(
+        CliExitCode::for_execution_state(ExecutionState::Skipped),
+        Some(CliExitCode::Failed)
+    );
+    assert_eq!(
+        CliExitCode::for_execution_state(ExecutionState::TimedOut),
+        Some(CliExitCode::TimedOut)
+    );
+    assert_eq!(
+        CliExitCode::for_execution_state(ExecutionState::Canceled),
+        Some(CliExitCode::Canceled)
+    );
+    assert_eq!(
+        CliExitCode::for_execution_state(ExecutionState::Running),
+        None
+    );
+}

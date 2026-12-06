@@ -1,0 +1,4846 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    str::FromStr,
+};
+
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::{
+    config::{BreakerConfig, Config, PathConflictPolicy},
+    domain::{
+        aggregate_graph_execution_state, Acceptance, Access, CleanupState, DiffSummary,
+        ExecutionState, FailureClass, FinalizeAction, FinalizeState, GraphSpec, Receipt,
+        ReceiptError, TaskBrief, TaskDefaults, ValidationError, Worker, RECEIPT_MAX_BYTES,
+        SCHEMA_VERSION,
+    },
+    scheduler::path_mutex::{
+        find_overlapping_projection, format_overlap_rule, project_allowed_globs,
+        projection_from_reserved, validate_graph_write_conflicts, PathProjection,
+    },
+};
+
+const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
+const MIGRATION_0002: &str = include_str!("../../migrations/0002_m2_dag.sql");
+const MIGRATION_0003: &str = include_str!("../../migrations/0003_m2_breaker.sql");
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Validation(#[from] ValidationError),
+    #[error(transparent)]
+    Receipt(#[from] ReceiptError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("idempotency conflict for ({tool}, {request_id})")]
+    IdempotencyConflict { tool: String, request_id: String },
+    #[error("{entity} not found: {id}")]
+    NotFound { entity: &'static str, id: String },
+    #[error("CAS conflict on task {task_id} at expected revision {expected_revision}")]
+    CasConflict {
+        task_id: String,
+        expected_revision: u64,
+    },
+    #[error("finalize conflict on task {task_id}")]
+    FinalizeConflict { task_id: String },
+    #[error("invalid execution state transition: {from:?} -> {to:?}")]
+    InvalidTransition {
+        from: ExecutionState,
+        to: ExecutionState,
+    },
+    #[error("unknown repository: {0}")]
+    UnknownRepo(String),
+    #[error("store is open in read-only mode")]
+    ReadOnly,
+    #[error("corrupt stored value in {field}: {detail}")]
+    CorruptData { field: &'static str, detail: String },
+    #[error("path conflict with {conflicting_id} on {overlap_rule}")]
+    PathConflict {
+        conflicting_id: String,
+        overlap_rule: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnqueueOutcome {
+    pub receipt: Receipt,
+    pub replayed: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskSnapshot {
+    pub id: String,
+    pub repo_id: String,
+    pub base_oid: String,
+    pub candidate_oid: Option<String>,
+    pub execution_state: ExecutionState,
+    pub finalize_state: FinalizeState,
+    pub cleanup_state: CleanupState,
+    pub reason_code: String,
+    pub deadline_at: Option<DateTime<Utc>>,
+    pub quality_repairs: u32,
+    pub revision: u64,
+    pub last_event_seq: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewLedgerEntry {
+    pub object_type: String,
+    pub object_id: String,
+    pub repo_id: String,
+    pub occurred_at: DateTime<Utc>,
+    pub channel: String,
+    pub stage: String,
+    pub outcome: String,
+    pub failure_class: Option<FailureClass>,
+    pub duration_ms: u64,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DecisionBinding {
+    pub task_id: String,
+    pub revision: u64,
+    pub candidate_oid: String,
+    pub target_ref: String,
+    pub target_oid: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GraphResultHead {
+    pub node_id: String,
+    pub task_id: String,
+    pub candidate_oid: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GraphDecisionBinding {
+    pub graph_id: String,
+    pub revision: u64,
+    pub result_heads: Vec<GraphResultHead>,
+    pub target_ref: String,
+    pub old_target_oid: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TaskRecord {
+    pub id: String,
+    pub repo_id: String,
+    pub graph_id: Option<String>,
+    pub node_id: Option<String>,
+    pub brief: TaskBrief,
+    pub base_oid: String,
+    pub candidate_oid: Option<String>,
+    pub execution_state: ExecutionState,
+    pub finalize_state: FinalizeState,
+    pub cleanup_state: CleanupState,
+    pub reason_code: String,
+    pub deadline_at: Option<DateTime<Utc>>,
+    pub quality_repairs: u32,
+    pub revision: u64,
+    pub last_event_seq: u64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum GraphEdgeKind {
+    #[serde(rename = "depends_on")]
+    DependsOn,
+    #[serde(rename = "base_from")]
+    BaseFrom,
+    #[serde(rename = "review_of")]
+    ReviewOf,
+}
+
+impl GraphEdgeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DependsOn => "depends_on",
+            Self::BaseFrom => "base_from",
+            Self::ReviewOf => "review_of",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GraphRecord {
+    pub id: String,
+    pub repo_id: String,
+    pub result_node_ids: Vec<String>,
+    pub execution_state: ExecutionState,
+    pub finalize_state: FinalizeState,
+    pub reason_code: String,
+    pub deadline_at: Option<DateTime<Utc>>,
+    pub revision: u64,
+    pub last_event_seq: u64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GraphEdgeRecord {
+    pub from_task_id: String,
+    pub to_task_id: String,
+    pub edge_kind: GraphEdgeKind,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GraphEnqueueOutcome {
+    pub graph_id: String,
+    pub execution_state: ExecutionState,
+    pub node_task_ids: BTreeMap<String, String>,
+    pub event_seq: u64,
+    pub deduplicated: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ArtifactRecord {
+    pub id: String,
+    pub task_id: String,
+    pub kind: String,
+    pub rel_path: String,
+    pub sha256: String,
+    pub byte_len: u64,
+    pub candidate_oid: Option<String>,
+    pub read_lease_count: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepoRecord {
+    pub id: String,
+    pub root: String,
+    pub target_ref: String,
+    pub policy_version: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HeartbeatState {
+    pub status: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewFinalizationRecord {
+    pub task_id: String,
+    pub approved_digest: String,
+    pub action: FinalizeAction,
+    pub target_ref: String,
+    pub old_oid: String,
+    pub new_oid: Option<String>,
+    pub phase: String,
+    pub cleanup_state: CleanupState,
+    pub reason_code: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorktreeRecord {
+    pub id: String,
+    pub task_id: String,
+    pub repo_id: String,
+    pub branch_name: String,
+    pub root_path: String,
+    pub base_oid: String,
+    pub head_oid: Option<String>,
+    pub cleanup_state: CleanupState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FinalizationRecord {
+    pub id: String,
+    pub task_id: String,
+    pub approved_digest: String,
+    pub action: FinalizeAction,
+    pub target_ref: String,
+    pub old_oid: String,
+    pub new_oid: Option<String>,
+    pub phase: String,
+    pub cleanup_state: CleanupState,
+    pub reason_code: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecoveryReport {
+    pub timed_out_tasks: u64,
+    pub interrupted_tasks: u64,
+    pub interrupted_attempts: u64,
+    pub retained_queued_tasks: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChannelLedgerStats {
+    pub total: u64,
+    pub succeeded: u64,
+    pub degraded: u64,
+    pub failed: u64,
+    pub failure_classes: BTreeMap<String, u64>,
+    pub fault_counts: BTreeMap<String, u64>,
+    pub total_duration_ms: u64,
+    pub avg_duration_ms: Option<f64>,
+    pub p50_duration_ms: Option<u64>,
+    pub p95_duration_ms: Option<u64>,
+    pub usage_known_count: u64,
+    pub known_usage_entries: u64,
+    pub usage_coverage_ratio: Option<f64>,
+    pub total_input_tokens: Option<u64>,
+    pub total_output_tokens: Option<u64>,
+    pub input_tokens_sum: Option<u64>,
+    pub output_tokens_sum: Option<u64>,
+    pub total_cost_usd: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QualityRepairStats {
+    pub total_repairs: u64,
+    pub tasks_with_repairs: u64,
+    pub max_repairs_hit: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DowngradeStats {
+    pub sol_attempts: u64,
+    pub downgraded_to_hydrogen: u64,
+    pub downgrade_rate: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LatencyStatsMs {
+    pub queue_p50_ms: Option<u64>,
+    pub queue_p95_ms: Option<u64>,
+    pub exec_p50_ms: Option<u64>,
+    pub exec_p95_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SecondReviewStats {
+    pub total_reviews: u64,
+    pub passed: u64,
+    pub changes_requested: u64,
+    pub inconclusive: u64,
+    pub explicit_reused: u64,
+    pub internal_spawned: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageCoverageStats {
+    pub total_attempts: u64,
+    pub attempts_with_usage: u64,
+    pub coverage_ratio: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LedgerReport {
+    pub from_utc: DateTime<Utc>,
+    pub to_utc: DateTime<Utc>,
+    pub total_entries: u64,
+    pub usage_coverage_ratio: Option<f64>,
+    pub failure_classes: BTreeMap<String, u64>,
+    pub by_channel: BTreeMap<String, ChannelLedgerStats>,
+    pub execution_outcomes: BTreeMap<String, u64>,
+    pub quality_repairs: QualityRepairStats,
+    pub downgrade_stats: DowngradeStats,
+    pub latency_ms: LatencyStatsMs,
+    pub second_review_stats: SecondReviewStats,
+    pub usage_coverage: UsageCoverageStats,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewArtifactRecord {
+    pub task_id: String,
+    pub attempt_id: Option<String>,
+    pub kind: String,
+    pub rel_path: String,
+    pub sha256: String,
+    pub byte_len: u64,
+    pub candidate_oid: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewRunRecord {
+    pub id: String,
+    pub task_id: String,
+    pub candidate_oid: String,
+    pub input_digest: String,
+    pub reviewer: Worker,
+    pub verdict: String,
+    pub deadline_at: DateTime<Utc>,
+    pub evidence_artifact_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SecondReviewMeta {
+    pub trigger: String,
+    pub reviewer: Worker,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_review_task_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BreakerKey {
+    pub channel: String,
+    pub provider: String,
+    pub model: String,
+}
+
+impl BreakerKey {
+    pub fn for_worker(worker: Worker, config: &Config) -> Self {
+        match worker {
+            Worker::Sol => Self {
+                channel: "sol".to_owned(),
+                provider: config.workers.sol.provider.clone(),
+                model: config.workers.sol.model.clone(),
+            },
+            Worker::Hydrogen => Self {
+                channel: "hydrogen".to_owned(),
+                provider: "gemlatch".to_owned(),
+                model: "gemini-4-hydrogen".to_owned(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChannelBreakerRecord {
+    pub channel: String,
+    pub provider: String,
+    pub model: String,
+    pub state: String,
+    pub consecutive_failures: u32,
+    pub open_until: Option<DateTime<Utc>>,
+    pub probe_lease_owner: Option<String>,
+    pub probe_lease_expires_at: Option<DateTime<Utc>>,
+    pub last_failure_class: Option<FailureClass>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BreakerPermit {
+    Closed,
+    HalfOpenProbe,
+    Open {
+        open_until: DateTime<Utc>,
+        last_failure_class: Option<FailureClass>,
+    },
+    ProbeInProgress {
+        lease_owner: String,
+        lease_expires_at: DateTime<Utc>,
+    },
+}
+
+pub struct Store {
+    conn: Connection,
+    readonly: bool,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let mut conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+        apply_migrations(&mut conn)?;
+        Ok(Self {
+            conn,
+            readonly: false,
+        })
+    }
+
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path.as_ref(), flags)?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA query_only = ON;",
+        )?;
+        Ok(Self {
+            conn,
+            readonly: true,
+        })
+    }
+
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    pub fn sync_repos(&mut self, config: &Config) -> Result<usize, StoreError> {
+        self.ensure_writable()?;
+        let now = format_utc(Utc::now());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut count = 0;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO repos (id, root, target_ref, policy_version, config_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                    root = excluded.root,
+                    target_ref = excluded.target_ref,
+                    policy_version = excluded.policy_version,
+                    config_json = excluded.config_json,
+                    updated_at = excluded.updated_at",
+            )?;
+            for (repo_id, repo) in &config.repos {
+                let root_str = repo.root.to_string_lossy().into_owned();
+                let cfg_json = serde_json::json!({
+                    "root": root_str,
+                    "target_ref": repo.target_ref,
+                    "policy_version": repo.policy_version,
+                    "forbidden_paths": repo.forbidden_paths,
+                    "cargo_target_dir": repo.cargo_target_dir,
+                    "checks": repo.checks,
+                })
+                .to_string();
+                stmt.execute(params![
+                    repo_id,
+                    root_str,
+                    repo.target_ref,
+                    repo.policy_version,
+                    cfg_json,
+                    now
+                ])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn enqueue_task_idempotent(
+        &mut self,
+        tool: &str,
+        request_id: &str,
+        brief: &TaskBrief,
+        base_oid: &str,
+        defaults: TaskDefaults,
+    ) -> Result<EnqueueOutcome, StoreError> {
+        self.enqueue_task_idempotent_with_policy(
+            tool,
+            request_id,
+            brief,
+            base_oid,
+            defaults,
+            PathConflictPolicy::Serialize,
+        )
+    }
+
+    pub fn enqueue_task_idempotent_with_policy(
+        &mut self,
+        tool: &str,
+        request_id: &str,
+        brief: &TaskBrief,
+        base_oid: &str,
+        defaults: TaskDefaults,
+        policy: PathConflictPolicy,
+    ) -> Result<EnqueueOutcome, StoreError> {
+        self.ensure_writable()?;
+        let resolved_brief = brief.with_defaults(defaults)?;
+        let brief_json = serde_json::to_string(&resolved_brief)?;
+        let payload_sha256 = hash_request_payload(tool, brief, base_oid)?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT payload_sha256, receipt_json FROM requests WHERE tool = ?1 AND request_id = ?2",
+                params![tool, request_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((stored_sha, receipt_json)) = existing {
+            if stored_sha == payload_sha256 {
+                let receipt: Receipt = serde_json::from_str(&receipt_json)?;
+                tx.commit()?;
+                return Ok(EnqueueOutcome {
+                    receipt,
+                    replayed: true,
+                });
+            }
+            return Err(StoreError::IdempotencyConflict {
+                tool: tool.to_owned(),
+                request_id: request_id.to_owned(),
+            });
+        }
+
+        let repo_exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM repos WHERE id = ?1",
+                params![resolved_brief.repo_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if repo_exists.is_none() {
+            return Err(StoreError::UnknownRepo(resolved_brief.repo_id));
+        }
+
+        if policy == PathConflictPolicy::Reject && resolved_brief.access == Access::Write {
+            let new_proj = project_allowed_globs(&resolved_brief.allowed_globs);
+            check_repo_write_conflicts_tx(&tx, &resolved_brief.repo_id, &new_proj)?;
+        }
+
+        let now = Utc::now();
+        let now_str = format_utc(now);
+        let deadline_secs = resolved_brief
+            .task_deadline_s
+            .unwrap_or(defaults.task_deadline_s);
+        let deadline_delta = i64::try_from(deadline_secs)
+            .ok()
+            .and_then(TimeDelta::try_seconds)
+            .ok_or_else(|| {
+                ValidationError::new("task_deadline_s", "must be a positive supported duration")
+            })?;
+        let deadline_str = format_utc(now + deadline_delta);
+        let task_id = format!("t_{}", Uuid::new_v4().simple());
+
+        tx.execute(
+            "INSERT INTO tasks (
+                id, repo_id, graph_id, node_id, brief_json, base_oid, candidate_oid,
+                execution_state, finalize_state, cleanup_state, reason_code, deadline_at,
+                quality_repairs, revision, created_at, updated_at
+             ) VALUES (?1, ?2, NULL, NULL, ?3, ?4, NULL, 'queued', 'pending', 'none', 'queued', ?5, 0, 0, ?6, ?6)",
+            params![
+                task_id,
+                resolved_brief.repo_id,
+                brief_json,
+                base_oid,
+                deadline_str,
+                now_str
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+             VALUES ('task', ?1, 'task_enqueued', ?2, ?3)",
+            params![
+                task_id,
+                serde_json::json!({ "repo_id": resolved_brief.repo_id, "base_oid": base_oid })
+                    .to_string(),
+                now_str
+            ],
+        )?;
+        let event_seq = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
+
+        let receipt = Receipt {
+            schema_version: SCHEMA_VERSION,
+            id: task_id,
+            execution_state: ExecutionState::Queued,
+            finalize_state: FinalizeState::Pending,
+            reason_code: "queued".to_owned(),
+            event_seq,
+            acceptance: Acceptance::NotRun,
+            decision_token: None,
+            worker: None,
+            quality_repairs: None,
+            checks: BTreeMap::new(),
+            diff: None,
+            second_review: None,
+            artifacts: BTreeMap::new(),
+            truncated: false,
+        };
+        let receipt_json = receipt.to_bounded_json(RECEIPT_MAX_BYTES)?;
+
+        tx.execute(
+            "INSERT INTO requests (tool, request_id, payload_sha256, receipt_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![tool, request_id, payload_sha256, receipt_json, now_str],
+        )?;
+
+        tx.commit()?;
+        Ok(EnqueueOutcome {
+            receipt,
+            replayed: false,
+        })
+    }
+
+    pub fn transition_execution_state(
+        &mut self,
+        task_id: &str,
+        expected_revision: u64,
+        to_state: ExecutionState,
+        reason_code: &str,
+        candidate_oid: Option<&str>,
+        ledger_entry: Option<&NewLedgerEntry>,
+    ) -> Result<TaskSnapshot, StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            String,
+            String,
+            u64,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            u32,
+        )> = tx
+            .query_row(
+                "SELECT execution_state, finalize_state, cleanup_state, revision, repo_id, base_oid, candidate_oid, deadline_at, quality_repairs
+                 FROM tasks WHERE id = ?1",
+                params![task_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (
+            exec_str,
+            fin_str,
+            clean_str,
+            current_rev,
+            repo_id,
+            base_oid,
+            current_cand,
+            deadline_str,
+            quality_repairs,
+        ) = row.ok_or_else(|| StoreError::NotFound {
+            entity: "task",
+            id: task_id.to_owned(),
+        })?;
+
+        if current_rev != expected_revision {
+            return Err(StoreError::CasConflict {
+                task_id: task_id.to_owned(),
+                expected_revision,
+            });
+        }
+
+        let from_state = parse_execution_state(&exec_str)?;
+        if !from_state.can_transition_to(to_state) {
+            return Err(StoreError::InvalidTransition {
+                from: from_state,
+                to: to_state,
+            });
+        }
+
+        let updated = tx.execute(
+            "UPDATE tasks
+             SET execution_state = ?1,
+                 reason_code = ?2,
+                 candidate_oid = COALESCE(?3, candidate_oid),
+                 revision = revision + 1,
+                 updated_at = ?4
+             WHERE id = ?5 AND revision = ?6",
+            params![
+                to_state.as_str(),
+                reason_code,
+                candidate_oid,
+                now_str,
+                task_id,
+                expected_revision
+            ],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::CasConflict {
+                task_id: task_id.to_owned(),
+                expected_revision,
+            });
+        }
+
+        if matches!(
+            to_state,
+            ExecutionState::Failed
+                | ExecutionState::Canceled
+                | ExecutionState::TimedOut
+                | ExecutionState::Skipped
+        ) {
+            tx.execute(
+                "DELETE FROM path_reservations WHERE task_id = ?1",
+                params![task_id],
+            )?;
+        }
+
+        tx.execute(
+            "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+             VALUES ('task', ?1, 'task_state_changed', ?2, ?3)",
+            params![
+                task_id,
+                serde_json::json!({
+                    "from": from_state.as_str(),
+                    "to": to_state.as_str(),
+                    "reason_code": reason_code,
+                    "revision": expected_revision + 1
+                })
+                .to_string(),
+                now_str
+            ],
+        )?;
+        let event_seq = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
+
+        if let Some(entry) = ledger_entry {
+            insert_ledger_entry(&tx, entry)?;
+        }
+
+        tx.commit()?;
+        Ok(TaskSnapshot {
+            id: task_id.to_owned(),
+            repo_id,
+            base_oid,
+            candidate_oid: candidate_oid.map(str::to_owned).or(current_cand),
+            execution_state: to_state,
+            finalize_state: parse_finalize_state(&fin_str)?,
+            cleanup_state: parse_cleanup_state(&clean_str)?,
+            reason_code: reason_code.to_owned(),
+            deadline_at: deadline_str
+                .as_deref()
+                .map(|s| parse_utc(s, "tasks.deadline_at"))
+                .transpose()?,
+            quality_repairs,
+            revision: expected_revision + 1,
+            last_event_seq: event_seq,
+        })
+    }
+
+    pub fn get_task(&self, task_id: &str) -> Result<TaskSnapshot, StoreError> {
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            u32,
+            u64,
+        )> = self
+            .conn
+            .query_row(
+                "SELECT id, repo_id, base_oid, candidate_oid, execution_state, finalize_state, cleanup_state, reason_code, deadline_at, quality_repairs, revision
+                 FROM tasks WHERE id = ?1",
+                params![task_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (
+            id,
+            repo_id,
+            base_oid,
+            candidate_oid,
+            exec_str,
+            fin_str,
+            clean_str,
+            reason_code,
+            deadline_str,
+            quality_repairs,
+            revision,
+        ) = row.ok_or_else(|| StoreError::NotFound {
+            entity: "task",
+            id: task_id.to_owned(),
+        })?;
+
+        let last_event_seq: u64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE object_id = ?1",
+            params![task_id],
+            |r| r.get(0),
+        )?;
+
+        Ok(TaskSnapshot {
+            id,
+            repo_id,
+            base_oid,
+            candidate_oid,
+            execution_state: parse_execution_state(&exec_str)?,
+            finalize_state: parse_finalize_state(&fin_str)?,
+            cleanup_state: parse_cleanup_state(&clean_str)?,
+            reason_code,
+            deadline_at: deadline_str
+                .as_deref()
+                .map(|s| parse_utc(s, "tasks.deadline_at"))
+                .transpose()?,
+            quality_repairs,
+            revision,
+            last_event_seq,
+        })
+    }
+
+    pub fn record_active_attempt(
+        &mut self,
+        task_id: &str,
+        attempt_no: u32,
+        stage: &str,
+        worker: &str,
+        deadline_at: DateTime<Utc>,
+    ) -> Result<String, StoreError> {
+        self.ensure_writable()?;
+        let attempt_id = format!("att_{}", Uuid::new_v4().simple());
+        let now_str = format_utc(Utc::now());
+        self.conn.execute(
+            "INSERT INTO attempts (id, task_id, attempt_no, stage, worker, deadline_at, status, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7)",
+            params![
+                attempt_id,
+                task_id,
+                attempt_no,
+                stage,
+                worker,
+                format_utc(deadline_at),
+                now_str
+            ],
+        )?;
+        Ok(attempt_id)
+    }
+
+    pub fn record_ledger_entry(&mut self, entry: &NewLedgerEntry) -> Result<u64, StoreError> {
+        self.ensure_writable()?;
+        insert_ledger_entry(&self.conn, entry)
+    }
+
+    pub fn register_artifact(
+        &mut self,
+        artifact: &NewArtifactRecord,
+    ) -> Result<String, StoreError> {
+        self.ensure_writable()?;
+        let id = format!("a_{}", Uuid::new_v4().simple());
+        let now_str = format_utc(Utc::now());
+        let byte_len = i64::try_from(artifact.byte_len).map_err(|_| StoreError::CorruptData {
+            field: "artifacts.byte_len",
+            detail: "artifact size exceeds i64::MAX".to_owned(),
+        })?;
+        self.conn.execute(
+            "INSERT INTO artifacts (id, task_id, attempt_id, kind, rel_path, sha256, byte_len, candidate_oid, read_lease_count, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
+            params![
+                id,
+                artifact.task_id,
+                artifact.attempt_id,
+                artifact.kind,
+                artifact.rel_path,
+                artifact.sha256,
+                byte_len,
+                artifact.candidate_oid,
+                now_str
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn recover_on_startup(
+        &mut self,
+        now_utc: DateTime<Utc>,
+    ) -> Result<RecoveryReport, StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(now_utc);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut active_tasks = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, repo_id, execution_state, deadline_at
+                 FROM tasks
+                 WHERE execution_state IN ('queued', 'running', 'verifying', 'reviewing')",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                active_tasks.push(row?);
+            }
+        }
+
+        let mut report = RecoveryReport::default();
+
+        for (task_id, repo_id, state_str, deadline_opt) in active_tasks {
+            let state = parse_execution_state(&state_str)?;
+            let deadline = deadline_opt
+                .as_deref()
+                .map(|s| parse_utc(s, "tasks.deadline_at"))
+                .transpose()?;
+
+            if deadline.is_some_and(|d| d <= now_utc) {
+                tx.execute(
+                    "UPDATE tasks
+                     SET execution_state = 'timed_out',
+                         reason_code = 'task_deadline_exceeded',
+                         revision = revision + 1,
+                         updated_at = ?1
+                     WHERE id = ?2",
+                    params![now_str, task_id],
+                )?;
+                let interrupted_att = tx.execute(
+                    "UPDATE attempts
+                     SET status = 'interrupted',
+                         failure_class = 'timeout',
+                         reason_code = 'task_deadline_exceeded',
+                         ended_at = ?1
+                     WHERE task_id = ?2 AND status = 'active'",
+                    params![now_str, task_id],
+                )?;
+                report.interrupted_attempts += interrupted_att as u64;
+                tx.execute(
+                    "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+                     VALUES ('task', ?1, 'task_timed_out_on_recovery', '{\"reason\":\"task_deadline_exceeded\"}', ?2)",
+                    params![task_id, now_str],
+                )?;
+                report.timed_out_tasks += 1;
+            } else if matches!(
+                state,
+                ExecutionState::Running | ExecutionState::Verifying | ExecutionState::Reviewing
+            ) {
+                tx.execute(
+                    "UPDATE tasks
+                     SET execution_state = 'needs_brain',
+                         reason_code = 'runtime_interrupted',
+                         revision = revision + 1,
+                         updated_at = ?1
+                     WHERE id = ?2",
+                    params![now_str, task_id],
+                )?;
+                let interrupted_att = tx.execute(
+                    "UPDATE attempts
+                     SET status = 'interrupted',
+                         failure_class = 'runtime_interrupted',
+                         reason_code = 'runtime_interrupted',
+                         ended_at = ?1
+                     WHERE task_id = ?2 AND status = 'active'",
+                    params![now_str, task_id],
+                )?;
+                report.interrupted_attempts += interrupted_att as u64;
+                tx.execute(
+                    "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+                     VALUES ('task', ?1, 'task_interrupted_on_recovery', '{\"reason\":\"runtime_interrupted\"}', ?2)",
+                    params![task_id, now_str],
+                )?;
+                tx.execute(
+                    "INSERT INTO ledger_entries (object_type, object_id, repo_id, occurred_at, channel, stage, outcome, failure_class, duration_ms, input_tokens, output_tokens, cost_usd)
+                     VALUES ('task', ?1, ?2, ?3, 'runtime', ?4, 'failed', 'runtime_interrupted', 0, NULL, NULL, NULL)",
+                    params![task_id, repo_id, now_str, state.as_str()],
+                )?;
+                report.interrupted_tasks += 1;
+            } else if state == ExecutionState::Queued {
+                report.retained_queued_tasks += 1;
+            }
+        }
+
+        tx.execute(
+            "DELETE FROM path_reservations
+             WHERE task_id IN (
+                 SELECT id FROM tasks
+                 WHERE execution_state IN ('queued', 'failed', 'timed_out', 'canceled', 'skipped')
+                    OR finalize_state IN ('merged', 'discarded')
+                    OR (graph_id IS NOT NULL AND graph_id IN (
+                        SELECT id FROM graphs WHERE finalize_state IN ('merged', 'discarded')
+                    ))
+             )",
+            [],
+        )?;
+
+        // Preserve non-expired `open` cooldowns across restarts; only clear expired orphan half_open probe leases.
+        tx.execute(
+            "UPDATE channel_breakers
+             SET probe_lease_owner = NULL,
+                 probe_lease_expires_at = NULL,
+                 probe_lease_id = NULL,
+                 updated_at = ?1
+             WHERE state = 'half_open'
+               AND (probe_lease_expires_at IS NULL OR probe_lease_expires_at <= ?1)",
+            params![now_str],
+        )?;
+
+        // On startup recovery no in-memory readers remain alive; clear orphaned read leases.
+        tx.execute(
+            "UPDATE worktrees SET read_refcount = 0 WHERE read_refcount != 0",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE artifacts SET read_lease_count = 0 WHERE read_lease_count != 0",
+            [],
+        )?;
+
+        tx.commit()?;
+        Ok(report)
+    }
+
+    pub fn ledger_report(
+        &self,
+        from_utc: DateTime<Utc>,
+        to_utc: DateTime<Utc>,
+    ) -> Result<LedgerReport, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT occurred_at, channel, outcome, failure_class, duration_ms, input_tokens, output_tokens, cost_usd
+             FROM ledger_entries",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<f64>>(7)?,
+            ))
+        })?;
+
+        struct Accumulator {
+            total: u64,
+            succeeded: u64,
+            degraded: u64,
+            failed: u64,
+            failure_classes: BTreeMap<String, u64>,
+            durations: Vec<u64>,
+            total_duration_ms: u64,
+            usage_known_count: u64,
+            input_tokens_sum: Option<u64>,
+            output_tokens_sum: Option<u64>,
+            cost_usd_sum: Option<f64>,
+        }
+
+        let mut per_channel: BTreeMap<String, Accumulator> = BTreeMap::new();
+        let mut global_failures: BTreeMap<String, u64> = BTreeMap::new();
+        let mut total_entries = 0u64;
+        let mut total_usage_known = 0u64;
+
+        for row in rows {
+            let (
+                occurred_str,
+                channel,
+                outcome,
+                failure_class,
+                duration_ms_raw,
+                input_tokens_raw,
+                output_tokens_raw,
+                cost_usd,
+            ) = row?;
+            let occurred = parse_utc(&occurred_str, "ledger_entries.occurred_at")?;
+            if occurred < from_utc || occurred > to_utc {
+                continue;
+            }
+
+            total_entries += 1;
+            let duration_ms = u64::try_from(duration_ms_raw).unwrap_or(0);
+            let input_tokens = input_tokens_raw.and_then(|v| u64::try_from(v).ok());
+            let output_tokens = output_tokens_raw.and_then(|v| u64::try_from(v).ok());
+            let has_usage = input_tokens.is_some() || output_tokens.is_some() || cost_usd.is_some();
+            if has_usage {
+                total_usage_known += 1;
+            }
+
+            let acc = per_channel.entry(channel).or_insert_with(|| Accumulator {
+                total: 0,
+                succeeded: 0,
+                degraded: 0,
+                failed: 0,
+                failure_classes: BTreeMap::new(),
+                durations: Vec::new(),
+                total_duration_ms: 0,
+                usage_known_count: 0,
+                input_tokens_sum: None,
+                output_tokens_sum: None,
+                cost_usd_sum: None,
+            });
+
+            acc.total += 1;
+            match outcome.as_str() {
+                "success" | "ready" => acc.succeeded += 1,
+                "degraded" => acc.degraded += 1,
+                _ => acc.failed += 1,
+            }
+            if let Some(fc) = failure_class {
+                *acc.failure_classes.entry(fc.clone()).or_insert(0) += 1;
+                *global_failures.entry(fc).or_insert(0) += 1;
+            }
+            acc.durations.push(duration_ms);
+            acc.total_duration_ms = acc.total_duration_ms.saturating_add(duration_ms);
+            if has_usage {
+                acc.usage_known_count += 1;
+            }
+            if let Some(tok) = input_tokens {
+                acc.input_tokens_sum = Some(acc.input_tokens_sum.unwrap_or(0).saturating_add(tok));
+            }
+            if let Some(tok) = output_tokens {
+                acc.output_tokens_sum =
+                    Some(acc.output_tokens_sum.unwrap_or(0).saturating_add(tok));
+            }
+            if let Some(cost) = cost_usd {
+                acc.cost_usd_sum = Some(acc.cost_usd_sum.unwrap_or(0.0) + cost);
+            }
+        }
+
+        let by_channel = per_channel
+            .into_iter()
+            .map(|(ch, mut acc)| {
+                acc.durations.sort_unstable();
+                let avg_duration_ms = if acc.total > 0 {
+                    Some(acc.total_duration_ms as f64 / acc.total as f64)
+                } else {
+                    None
+                };
+                let p50_duration_ms = percentile(&acc.durations, 50);
+                let p95_duration_ms = percentile(&acc.durations, 95);
+                let usage_coverage_ratio = if acc.total > 0 {
+                    Some(acc.usage_known_count as f64 / acc.total as f64)
+                } else {
+                    None
+                };
+                (
+                    ch,
+                    ChannelLedgerStats {
+                        total: acc.total,
+                        succeeded: acc.succeeded,
+                        degraded: acc.degraded,
+                        failed: acc.failed,
+                        failure_classes: acc.failure_classes.clone(),
+                        fault_counts: acc.failure_classes,
+                        total_duration_ms: acc.total_duration_ms,
+                        avg_duration_ms,
+                        p50_duration_ms,
+                        p95_duration_ms,
+                        usage_known_count: acc.usage_known_count,
+                        known_usage_entries: acc.usage_known_count,
+                        usage_coverage_ratio,
+                        total_input_tokens: acc.input_tokens_sum,
+                        total_output_tokens: acc.output_tokens_sum,
+                        input_tokens_sum: acc.input_tokens_sum,
+                        output_tokens_sum: acc.output_tokens_sum,
+                        total_cost_usd: acc.cost_usd_sum,
+                    },
+                )
+            })
+            .collect();
+
+        let usage_coverage_ratio = if total_entries > 0 {
+            Some(total_usage_known as f64 / total_entries as f64)
+        } else {
+            None
+        };
+        let usage_coverage = UsageCoverageStats {
+            total_attempts: total_entries,
+            attempts_with_usage: total_usage_known,
+            coverage_ratio: usage_coverage_ratio,
+        };
+
+        let mut execution_outcomes: BTreeMap<String, u64> = BTreeMap::new();
+        let mut quality_repairs = QualityRepairStats::default();
+        {
+            let mut task_stmt = self.conn.prepare(
+                "SELECT execution_state, quality_repairs, reason_code, updated_at FROM tasks",
+            )?;
+            let task_rows = task_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u32>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in task_rows {
+                let (exec_str, repairs, reason_code, updated_str) = row?;
+                let updated_at = parse_utc(&updated_str, "tasks.updated_at")?;
+                if updated_at < from_utc || updated_at > to_utc {
+                    continue;
+                }
+                if parse_execution_state(&exec_str)?.is_terminal() {
+                    *execution_outcomes.entry(exec_str).or_insert(0) += 1;
+                }
+                if repairs > 0 {
+                    quality_repairs.total_repairs += u64::from(repairs);
+                    quality_repairs.tasks_with_repairs += 1;
+                }
+                if reason_code == "quality_repair_limit_exceeded" {
+                    quality_repairs.max_repairs_hit += 1;
+                }
+            }
+        }
+
+        let mut queue_latencies: Vec<u64> = Vec::new();
+        let mut exec_latencies: Vec<u64> = Vec::new();
+        let mut sol_attempts = 0u64;
+        let mut task_worker_attempts: BTreeMap<String, (Option<u32>, Option<u32>)> =
+            BTreeMap::new();
+        {
+            let mut att_stmt = self.conn.prepare(
+                "SELECT a.task_id, a.attempt_no, a.worker, a.stage, a.started_at, a.ended_at, t.created_at
+                 FROM attempts a
+                 JOIN tasks t ON t.id = a.task_id",
+            )?;
+            let att_rows = att_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, u32>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })?;
+            for row in att_rows {
+                let (task_id, attempt_no, worker, stage, started_str, ended_opt, created_str) =
+                    row?;
+                let started_at = parse_utc(&started_str, "attempts.started_at")?;
+                if started_at < from_utc || started_at > to_utc {
+                    continue;
+                }
+                if attempt_no == 1 {
+                    let created_at = parse_utc(&created_str, "tasks.created_at")?;
+                    let q_ms = (started_at - created_at).num_milliseconds().max(0) as u64;
+                    queue_latencies.push(q_ms);
+                }
+                if let Some(ended_str) = ended_opt {
+                    let ended_at = parse_utc(&ended_str, "attempts.ended_at")?;
+                    let e_ms = (ended_at - started_at).num_milliseconds().max(0) as u64;
+                    exec_latencies.push(e_ms);
+                }
+                if stage == "execute" {
+                    let entry = task_worker_attempts.entry(task_id).or_insert((None, None));
+                    if worker == "sol" {
+                        sol_attempts += 1;
+                        entry.0 = Some(entry.0.map_or(attempt_no, |prev| prev.min(attempt_no)));
+                    } else if worker == "hydrogen" {
+                        entry.1 = Some(entry.1.map_or(attempt_no, |prev| prev.max(attempt_no)));
+                    }
+                }
+            }
+        }
+        let downgraded_to_hydrogen = task_worker_attempts
+            .values()
+            .filter(|(sol_min, hydro_max)| match (sol_min, hydro_max) {
+                (Some(s), Some(h)) => h > s,
+                _ => false,
+            })
+            .count() as u64;
+        let downgrade_rate = if sol_attempts > 0 {
+            Some(downgraded_to_hydrogen as f64 / sol_attempts as f64)
+        } else {
+            None
+        };
+        let downgrade_stats = DowngradeStats {
+            sol_attempts,
+            downgraded_to_hydrogen,
+            downgrade_rate,
+        };
+
+        queue_latencies.sort_unstable();
+        exec_latencies.sort_unstable();
+        let latency_ms = LatencyStatsMs {
+            queue_p50_ms: nearest_rank_percentile(&queue_latencies, 50),
+            queue_p95_ms: nearest_rank_percentile(&queue_latencies, 95),
+            exec_p50_ms: nearest_rank_percentile(&exec_latencies, 50),
+            exec_p95_ms: nearest_rank_percentile(&exec_latencies, 95),
+        };
+
+        let mut second_review_stats = SecondReviewStats::default();
+        {
+            let mut rev_stmt = self
+                .conn
+                .prepare("SELECT task_id, verdict, created_at FROM review_runs")?;
+            let rev_rows = rev_stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rev_rows {
+                let (task_id, verdict, created_str) = row?;
+                let created_at = parse_utc(&created_str, "review_runs.created_at")?;
+                if created_at < from_utc || created_at > to_utc {
+                    continue;
+                }
+                second_review_stats.total_reviews += 1;
+                match verdict.as_str() {
+                    "pass" => second_review_stats.passed += 1,
+                    "changes_requested" => second_review_stats.changes_requested += 1,
+                    _ => second_review_stats.inconclusive += 1,
+                }
+                let is_explicit = match self.get_second_review_meta(&task_id)? {
+                    Some(meta) => meta.explicit_review_task_id.is_some(),
+                    None => {
+                        let count: i64 = self.conn.query_row(
+                            "SELECT COUNT(*) FROM graph_edges WHERE from_task_id = ?1 AND edge_kind = 'review_of'",
+                            params![task_id],
+                            |r| r.get(0),
+                        )?;
+                        count > 0
+                    }
+                };
+                if is_explicit {
+                    second_review_stats.explicit_reused += 1;
+                } else {
+                    second_review_stats.internal_spawned += 1;
+                }
+            }
+        }
+
+        Ok(LedgerReport {
+            from_utc,
+            to_utc,
+            total_entries,
+            usage_coverage_ratio,
+            failure_classes: global_failures,
+            by_channel,
+            execution_outcomes,
+            quality_repairs,
+            downgrade_stats,
+            latency_ms,
+            second_review_stats,
+            usage_coverage,
+        })
+    }
+
+    pub fn get_task_record(&self, task_id: &str) -> Result<TaskRecord, StoreError> {
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            u32,
+            u64,
+            String,
+            String,
+        )> = self
+            .conn
+            .query_row(
+                "SELECT id, repo_id, graph_id, node_id, brief_json, base_oid, candidate_oid, execution_state, finalize_state, cleanup_state, reason_code, deadline_at, quality_repairs, revision, created_at, updated_at
+                 FROM tasks WHERE id = ?1",
+                params![task_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
+                        r.get(14)?,
+                        r.get(15)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (
+            id,
+            repo_id,
+            graph_id,
+            node_id,
+            brief_json,
+            base_oid,
+            candidate_oid,
+            exec_str,
+            fin_str,
+            clean_str,
+            reason_code,
+            deadline_str,
+            quality_repairs,
+            revision,
+            created_str,
+            updated_str,
+        ) = row.ok_or_else(|| StoreError::NotFound {
+            entity: "task",
+            id: task_id.to_owned(),
+        })?;
+
+        let last_event_seq: u64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE object_id = ?1",
+            params![task_id],
+            |r| r.get(0),
+        )?;
+
+        Ok(TaskRecord {
+            id,
+            repo_id,
+            graph_id,
+            node_id,
+            brief: serde_json::from_str(&brief_json)?,
+            base_oid,
+            candidate_oid,
+            execution_state: parse_execution_state(&exec_str)?,
+            finalize_state: parse_finalize_state(&fin_str)?,
+            cleanup_state: parse_cleanup_state(&clean_str)?,
+            reason_code,
+            deadline_at: deadline_str
+                .as_deref()
+                .map(|s| parse_utc(s, "tasks.deadline_at"))
+                .transpose()?,
+            quality_repairs,
+            revision,
+            last_event_seq,
+            created_at: parse_utc(&created_str, "tasks.created_at")?,
+            updated_at: parse_utc(&updated_str, "tasks.updated_at")?,
+        })
+    }
+
+    pub fn next_queued_task(&self) -> Result<Option<TaskRecord>, StoreError> {
+        let next_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM tasks WHERE execution_state = 'queued' ORDER BY created_at ASC, id ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match next_id {
+            Some(id) => self.get_task_record(&id).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_repo(&self, repo_id: &str) -> Result<RepoRecord, StoreError> {
+        let row: Option<(String, String, String, u32)> = self
+            .conn
+            .query_row(
+                "SELECT id, root, target_ref, policy_version FROM repos WHERE id = ?1",
+                params![repo_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let (id, root, target_ref, policy_version) = row.ok_or_else(|| StoreError::NotFound {
+            entity: "repo",
+            id: repo_id.to_owned(),
+        })?;
+        Ok(RepoRecord {
+            id,
+            root,
+            target_ref,
+            policy_version,
+        })
+    }
+
+    pub fn finish_attempt(
+        &mut self,
+        attempt_id: &str,
+        status: &str,
+        failure_class: Option<FailureClass>,
+        reason_code: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        self.conn.execute(
+            "UPDATE attempts
+             SET status = ?1,
+                 failure_class = ?2,
+                 reason_code = ?3,
+                 session_id = COALESCE(?4, session_id),
+                 ended_at = ?5
+             WHERE id = ?6",
+            params![
+                status,
+                failure_class.map(FailureClass::as_str),
+                reason_code,
+                session_id,
+                now_str,
+                attempt_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_worker_session(
+        &mut self,
+        task_id: &str,
+        worker: Worker,
+        model: &str,
+        external_session_id: &str,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        let id = format!("ws_{}", Uuid::new_v4().simple());
+        self.conn.execute(
+            "INSERT INTO worker_sessions (id, task_id, worker, model, worktree_id, external_session_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?6)
+             ON CONFLICT(task_id, worker, external_session_id) DO UPDATE SET
+                model = excluded.model,
+                updated_at = excluded.updated_at",
+            params![id, task_id, worker.as_str(), model, external_session_id, now_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn transition_for_quality_repair(
+        &mut self,
+        task_id: &str,
+        expected_revision: u64,
+        reason_code: &str,
+        ledger_entry: Option<&NewLedgerEntry>,
+    ) -> Result<TaskSnapshot, StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            String,
+            String,
+            u64,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            u32,
+        )> = tx
+            .query_row(
+                "SELECT execution_state, finalize_state, cleanup_state, revision, repo_id, base_oid, candidate_oid, deadline_at, quality_repairs
+                 FROM tasks WHERE id = ?1",
+                params![task_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (
+            exec_str,
+            fin_str,
+            clean_str,
+            current_rev,
+            repo_id,
+            base_oid,
+            candidate_oid,
+            deadline_str,
+            quality_repairs,
+        ) = row.ok_or_else(|| StoreError::NotFound {
+            entity: "task",
+            id: task_id.to_owned(),
+        })?;
+
+        if current_rev != expected_revision {
+            return Err(StoreError::CasConflict {
+                task_id: task_id.to_owned(),
+                expected_revision,
+            });
+        }
+
+        let from_state = parse_execution_state(&exec_str)?;
+        if !from_state.can_transition_to(ExecutionState::Running) {
+            return Err(StoreError::InvalidTransition {
+                from: from_state,
+                to: ExecutionState::Running,
+            });
+        }
+
+        let updated = tx.execute(
+            "UPDATE tasks
+             SET execution_state = 'running',
+                 reason_code = ?1,
+                 quality_repairs = quality_repairs + 1,
+                 revision = revision + 1,
+                 updated_at = ?2
+             WHERE id = ?3 AND revision = ?4",
+            params![reason_code, now_str, task_id, expected_revision],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::CasConflict {
+                task_id: task_id.to_owned(),
+                expected_revision,
+            });
+        }
+
+        tx.execute(
+            "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+             VALUES ('task', ?1, 'task_state_changed', ?2, ?3)",
+            params![
+                task_id,
+                serde_json::json!({
+                    "from": from_state.as_str(),
+                    "to": ExecutionState::Running.as_str(),
+                    "reason_code": reason_code,
+                    "quality_repairs": quality_repairs + 1,
+                    "revision": expected_revision + 1
+                })
+                .to_string(),
+                now_str
+            ],
+        )?;
+        let event_seq = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
+
+        if let Some(entry) = ledger_entry {
+            insert_ledger_entry(&tx, entry)?;
+        }
+
+        tx.commit()?;
+        Ok(TaskSnapshot {
+            id: task_id.to_owned(),
+            repo_id,
+            base_oid,
+            candidate_oid,
+            execution_state: ExecutionState::Running,
+            finalize_state: parse_finalize_state(&fin_str)?,
+            cleanup_state: parse_cleanup_state(&clean_str)?,
+            reason_code: reason_code.to_owned(),
+            deadline_at: deadline_str
+                .as_deref()
+                .map(|s| parse_utc(s, "tasks.deadline_at"))
+                .transpose()?,
+            quality_repairs: quality_repairs + 1,
+            revision: expected_revision + 1,
+            last_event_seq: event_seq,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_check_run(
+        &mut self,
+        task_id: &str,
+        candidate_oid: &str,
+        input_digest: &str,
+        check_id: &str,
+        verdict: &str,
+        deadline_at: DateTime<Utc>,
+        evidence_artifact_id: Option<&str>,
+    ) -> Result<String, StoreError> {
+        self.ensure_writable()?;
+        let id = format!("chk_{}", Uuid::new_v4().simple());
+        let now_str = format_utc(Utc::now());
+        self.conn.execute(
+            "INSERT INTO check_runs (id, task_id, candidate_oid, input_digest, check_id, verdict, deadline_at, evidence_artifact_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                task_id,
+                candidate_oid,
+                input_digest,
+                check_id,
+                verdict,
+                format_utc(deadline_at),
+                evidence_artifact_id,
+                now_str
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_check_runs(&self, task_id: &str) -> Result<BTreeMap<String, String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT check_id, verdict FROM check_runs WHERE task_id = ?1 ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![task_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let (check_id, verdict) = row?;
+            map.insert(check_id, verdict);
+        }
+        Ok(map)
+    }
+
+    pub fn list_task_artifacts(
+        &self,
+        task_id: &str,
+    ) -> Result<BTreeMap<String, String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT kind, id FROM artifacts WHERE task_id = ?1 ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![task_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let (kind, id) = row?;
+            map.insert(kind, id);
+        }
+        Ok(map)
+    }
+
+    pub fn latest_attempt_worker(&self, task_id: &str) -> Result<Option<Worker>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT worker FROM attempts WHERE task_id = ?1 ORDER BY attempt_no DESC LIMIT 1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| {
+            serde_json::from_value(serde_json::Value::String(s)).map_err(|err| {
+                StoreError::CorruptData {
+                    field: "attempts.worker",
+                    detail: err.to_string(),
+                }
+            })
+        })
+        .transpose()
+    }
+
+    pub fn record_task_acceptance(
+        &mut self,
+        task_id: &str,
+        acceptance: Acceptance,
+        diff: Option<&DiffSummary>,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        let payload = serde_json::json!({
+            "acceptance": acceptance,
+            "diff": diff,
+        })
+        .to_string();
+        self.conn.execute(
+            "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+             VALUES ('task', ?1, 'task_acceptance_recorded', ?2, ?3)",
+            params![task_id, payload, now_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_task_acceptance(
+        &self,
+        task_id: &str,
+    ) -> Result<(Acceptance, Option<DiffSummary>), StoreError> {
+        let payload_json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT payload_json FROM events
+                 WHERE object_id = ?1 AND event_type = 'task_acceptance_recorded'
+                 ORDER BY seq DESC LIMIT 1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match payload_json {
+            Some(raw) => {
+                #[derive(Deserialize)]
+                struct AcceptancePayload {
+                    acceptance: Acceptance,
+                    diff: Option<DiffSummary>,
+                }
+                let parsed: AcceptancePayload = serde_json::from_str(&raw)?;
+                Ok((parsed.acceptance, parsed.diff))
+            }
+            None => Ok((Acceptance::NotRun, None)),
+        }
+    }
+
+    pub fn save_decision_token(
+        &mut self,
+        task_id: &str,
+        token: &str,
+        binding: &DecisionBinding,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let key = format!("decision_token:{task_id}");
+        let value = serde_json::json!({
+            "token": token,
+            "binding": binding,
+        })
+        .to_string();
+        let now_str = format_utc(Utc::now());
+        self.conn.execute(
+            "INSERT INTO runtime_state (key, value, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_decision_token(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<(String, DecisionBinding)>, StoreError> {
+        let key = format!("decision_token:{task_id}");
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM runtime_state WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => {
+                #[derive(Deserialize)]
+                struct Stored {
+                    token: String,
+                    binding: DecisionBinding,
+                }
+                let parsed: Stored = serde_json::from_str(&json)?;
+                Ok(Some((parsed.token, parsed.binding)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_graph_decision_token(
+        &mut self,
+        graph_id: &str,
+        token: &str,
+        binding: &GraphDecisionBinding,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let key = format!("graph_decision_token:{graph_id}");
+        let value = serde_json::json!({
+            "token": token,
+            "binding": binding,
+        })
+        .to_string();
+        let now_str = format_utc(Utc::now());
+        self.conn.execute(
+            "INSERT INTO runtime_state (key, value, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_graph_decision_token(
+        &self,
+        graph_id: &str,
+    ) -> Result<Option<(String, GraphDecisionBinding)>, StoreError> {
+        let key = format!("graph_decision_token:{graph_id}");
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM runtime_state WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => {
+                #[derive(Deserialize)]
+                struct Stored {
+                    token: String,
+                    binding: GraphDecisionBinding,
+                }
+                let parsed: Stored = serde_json::from_str(&json)?;
+                Ok(Some((parsed.token, parsed.binding)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn check_idempotency(
+        &self,
+        tool: &str,
+        request_id: &str,
+        payload_sha256: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let existing: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT payload_sha256, receipt_json FROM requests WHERE tool = ?1 AND request_id = ?2",
+                params![tool, request_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match existing {
+            Some((stored_sha, response_json)) => {
+                if stored_sha == payload_sha256 {
+                    Ok(Some(response_json))
+                } else {
+                    Err(StoreError::IdempotencyConflict {
+                        tool: tool.to_owned(),
+                        request_id: request_id.to_owned(),
+                    })
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_idempotency(
+        &mut self,
+        tool: &str,
+        request_id: &str,
+        payload_sha256: &str,
+        response_json: &str,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        self.conn.execute(
+            "INSERT INTO requests (tool, request_id, payload_sha256, receipt_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![tool, request_id, payload_sha256, response_json, now_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn finalize_task(
+        &mut self,
+        task_id: &str,
+        to_finalize: FinalizeState,
+        to_cleanup: CleanupState,
+        reason_code: &str,
+        record: &NewFinalizationRecord,
+    ) -> Result<TaskSnapshot, StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            String,
+            String,
+            u64,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            u32,
+        )> = tx
+            .query_row(
+                "SELECT execution_state, finalize_state, cleanup_state, revision, repo_id, base_oid, candidate_oid, deadline_at, quality_repairs
+                 FROM tasks WHERE id = ?1",
+                params![task_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (
+            exec_str,
+            fin_str,
+            clean_str,
+            revision,
+            repo_id,
+            base_oid,
+            candidate_oid,
+            deadline_str,
+            quality_repairs,
+        ) = row.ok_or_else(|| StoreError::NotFound {
+            entity: "task",
+            id: task_id.to_owned(),
+        })?;
+
+        let exec_state = parse_execution_state(&exec_str)?;
+        let existing_fin_id: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id, phase FROM finalizations
+                 WHERE object_type = 'task' AND object_id = ?1 AND approved_digest = ?2
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![task_id, record.approved_digest],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((fin_id, phase)) = existing_fin_id {
+            if phase == to_finalize.as_str() && fin_str == to_finalize.as_str() {
+                let last_seq: u64 = tx
+                    .query_row(
+                        "SELECT COALESCE(MAX(seq), 0) FROM events WHERE object_id = ?1",
+                        params![task_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                tx.commit()?;
+                return Ok(TaskSnapshot {
+                    id: task_id.to_owned(),
+                    repo_id,
+                    base_oid,
+                    candidate_oid,
+                    execution_state: exec_state,
+                    finalize_state: parse_finalize_state(&fin_str)?,
+                    cleanup_state: parse_cleanup_state(&clean_str)?,
+                    reason_code: reason_code.to_owned(),
+                    deadline_at: deadline_str
+                        .as_deref()
+                        .map(|s| parse_utc(s, "tasks.deadline_at"))
+                        .transpose()?,
+                    quality_repairs,
+                    revision,
+                    last_event_seq: last_seq,
+                });
+            }
+            let _ = fin_id;
+        }
+
+        tx.execute(
+            "UPDATE tasks
+             SET finalize_state = ?1,
+                 cleanup_state = ?2,
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![to_finalize.as_str(), to_cleanup.as_str(), now_str, task_id],
+        )?;
+
+        if matches!(
+            to_finalize,
+            FinalizeState::Merged | FinalizeState::Discarded
+        ) {
+            tx.execute(
+                "DELETE FROM path_reservations WHERE task_id = ?1",
+                params![task_id],
+            )?;
+        }
+
+        let fin_id = format!("fin_{}", Uuid::new_v4().simple());
+        tx.execute(
+            "INSERT INTO finalizations (id, object_type, object_id, approved_digest, action, target_ref, old_oid, new_oid, phase, cleanup_state, reason_code, created_at, updated_at)
+             VALUES (?1, 'task', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                fin_id,
+                record.task_id,
+                record.approved_digest,
+                record.action.as_str(),
+                record.target_ref,
+                record.old_oid,
+                record.new_oid,
+                record.phase,
+                record.cleanup_state.as_str(),
+                record.reason_code,
+                now_str
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+             VALUES ('task', ?1, 'task_finalized', ?2, ?3)",
+            params![
+                task_id,
+                serde_json::json!({
+                    "finalize_state": to_finalize.as_str(),
+                    "cleanup_state": to_cleanup.as_str(),
+                    "reason_code": reason_code,
+                    "finalization_id": fin_id,
+                })
+                .to_string(),
+                now_str
+            ],
+        )?;
+        let event_seq = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
+
+        tx.commit()?;
+        Ok(TaskSnapshot {
+            id: task_id.to_owned(),
+            repo_id,
+            base_oid,
+            candidate_oid,
+            execution_state: exec_state,
+            finalize_state: to_finalize,
+            cleanup_state: to_cleanup,
+            reason_code: reason_code.to_owned(),
+            deadline_at: deadline_str
+                .as_deref()
+                .map(|s| parse_utc(s, "tasks.deadline_at"))
+                .transpose()?,
+            quality_repairs,
+            revision,
+            last_event_seq: event_seq,
+        })
+    }
+
+    pub fn register_worktree(
+        &mut self,
+        task_id: &str,
+        repo_id: &str,
+        branch_name: &str,
+        root_path: &Path,
+        base_oid: &str,
+    ) -> Result<String, StoreError> {
+        self.ensure_writable()?;
+        let id = format!("wt_{}", Uuid::new_v4().simple());
+        let now_str = format_utc(Utc::now());
+        let root_str = root_path.to_string_lossy().into_owned();
+        self.conn.execute(
+            "INSERT INTO worktrees (id, task_id, repo_id, branch_name, root_path, base_oid, head_oid, write_locked, cleanup_state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, 1, 'none', ?7, ?7)",
+            params![id, task_id, repo_id, branch_name, root_str, base_oid, now_str],
+        )?;
+        Ok(id)
+    }
+
+    pub fn get_task_worktree(&self, task_id: &str) -> Result<Option<WorktreeRecord>, StoreError> {
+        type WorktreeRow = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+        );
+        let row: Option<WorktreeRow> = self
+            .conn
+            .query_row(
+                "SELECT id, task_id, repo_id, branch_name, root_path, base_oid, head_oid, cleanup_state
+                 FROM worktrees WHERE task_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            )
+            .optional()?;
+        row.map(
+            |(id, task_id, repo_id, branch_name, root_path, base_oid, head_oid, clean_str)| {
+                Ok(WorktreeRecord {
+                    id,
+                    task_id,
+                    repo_id,
+                    branch_name,
+                    root_path,
+                    base_oid,
+                    head_oid,
+                    cleanup_state: parse_cleanup_state(&clean_str)?,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    pub fn update_task_base_oid(
+        &mut self,
+        task_id: &str,
+        base_oid: &str,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        let updated = self.conn.execute(
+            "UPDATE tasks SET base_oid = ?1, updated_at = ?2 WHERE id = ?3",
+            params![base_oid, now_str, task_id],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::NotFound {
+                entity: "task",
+                id: task_id.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn update_worktree_cleanup(
+        &mut self,
+        task_id: &str,
+        cleanup_state: CleanupState,
+        head_oid: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        self.conn.execute(
+            "UPDATE worktrees
+             SET cleanup_state = ?1,
+                 head_oid = COALESCE(?2, head_oid),
+                 write_locked = CASE WHEN ?1 = 'removed' THEN 0 ELSE write_locked END,
+                 updated_at = ?3
+             WHERE task_id = ?4",
+            params![cleanup_state.as_str(), head_oid, now_str, task_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn begin_finalization(
+        &mut self,
+        record: &NewFinalizationRecord,
+    ) -> Result<String, StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        let fin_id = format!("fin_{}", Uuid::new_v4().simple());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = match record.action {
+            FinalizeAction::Merge => tx.execute(
+                "UPDATE tasks
+                 SET finalize_state = ?1, updated_at = ?2
+                 WHERE id = ?3 AND finalize_state = 'pending' AND execution_state = 'ready'",
+                params![record.phase, now_str, record.task_id],
+            )?,
+            FinalizeAction::Discard => tx.execute(
+                "UPDATE tasks
+                 SET finalize_state = ?1, updated_at = ?2
+                 WHERE id = ?3 AND finalize_state = 'pending'
+                   AND execution_state IN ('ready', 'needs_brain', 'failed', 'timed_out', 'canceled', 'skipped')",
+                params![record.phase, now_str, record.task_id],
+            )?,
+        };
+        if updated != 1 {
+            return Err(StoreError::FinalizeConflict {
+                task_id: record.task_id.clone(),
+            });
+        }
+        tx.execute(
+            "INSERT INTO finalizations (id, object_type, object_id, approved_digest, action, target_ref, old_oid, new_oid, phase, cleanup_state, reason_code, created_at, updated_at)
+             VALUES (?1, 'task', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                fin_id,
+                record.task_id,
+                record.approved_digest,
+                record.action.as_str(),
+                record.target_ref,
+                record.old_oid,
+                record.new_oid,
+                record.phase,
+                record.cleanup_state.as_str(),
+                record.reason_code,
+                now_str
+            ],
+        )?;
+        tx.commit()?;
+        Ok(fin_id)
+    }
+
+    pub fn set_finalization_planned_oid(
+        &mut self,
+        fin_id: &str,
+        planned_new_oid: &str,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        self.conn.execute(
+            "UPDATE finalizations SET new_oid = ?1, updated_at = ?2 WHERE id = ?3",
+            params![planned_new_oid, now_str, fin_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn complete_finalization(
+        &mut self,
+        fin_id: &str,
+        task_id: &str,
+        to_finalize: FinalizeState,
+        to_cleanup: CleanupState,
+        new_oid: Option<&str>,
+        reason_code: &str,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE finalizations
+             SET phase = ?1,
+                 cleanup_state = ?2,
+                 new_oid = COALESCE(?3, new_oid),
+                 reason_code = ?4,
+                 updated_at = ?5
+             WHERE id = ?6",
+            params![
+                to_finalize.as_str(),
+                to_cleanup.as_str(),
+                new_oid,
+                reason_code,
+                now_str,
+                fin_id
+            ],
+        )?;
+        tx.execute(
+            "UPDATE tasks
+             SET finalize_state = ?1,
+                 cleanup_state = ?2,
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![to_finalize.as_str(), to_cleanup.as_str(), now_str, task_id],
+        )?;
+        if matches!(
+            to_finalize,
+            FinalizeState::Merged | FinalizeState::Discarded
+        ) {
+            tx.execute(
+                "DELETE FROM path_reservations WHERE task_id = ?1",
+                params![task_id],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+             VALUES ('task', ?1, 'task_finalized', ?2, ?3)",
+            params![
+                task_id,
+                serde_json::json!({
+                    "finalize_state": to_finalize.as_str(),
+                    "cleanup_state": to_cleanup.as_str(),
+                    "reason_code": reason_code,
+                    "finalization_id": fin_id,
+                })
+                .to_string(),
+                now_str
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_merging_finalizations(&self) -> Result<Vec<FinalizationRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, object_id, approved_digest, action, target_ref, old_oid, new_oid, phase, cleanup_state, reason_code
+             FROM finalizations
+             WHERE object_type = 'task' AND phase = 'merging'
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                id,
+                task_id,
+                approved_digest,
+                action_str,
+                target_ref,
+                old_oid,
+                new_oid,
+                phase,
+                clean_str,
+                reason_code,
+            ) = row?;
+            let action = match action_str.as_str() {
+                "merge" => FinalizeAction::Merge,
+                "discard" => FinalizeAction::Discard,
+                _ => {
+                    return Err(StoreError::CorruptData {
+                        field: "finalizations.action",
+                        detail: action_str,
+                    })
+                }
+            };
+            out.push(FinalizationRecord {
+                id,
+                task_id,
+                approved_digest,
+                action,
+                target_ref,
+                old_oid,
+                new_oid,
+                phase,
+                cleanup_state: parse_cleanup_state(&clean_str)?,
+                reason_code,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_merging_graph_finalizations(&self) -> Result<Vec<FinalizationRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, object_id, approved_digest, action, target_ref, old_oid, new_oid, phase, cleanup_state, reason_code
+             FROM finalizations
+             WHERE object_type = 'graph' AND phase = 'merging'
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                id,
+                graph_id,
+                approved_digest,
+                action_str,
+                target_ref,
+                old_oid,
+                new_oid,
+                phase,
+                clean_str,
+                reason_code,
+            ) = row?;
+            let action = match action_str.as_str() {
+                "merge" => FinalizeAction::Merge,
+                "discard" => FinalizeAction::Discard,
+                _ => {
+                    return Err(StoreError::CorruptData {
+                        field: "finalizations.action",
+                        detail: action_str,
+                    })
+                }
+            };
+            out.push(FinalizationRecord {
+                id,
+                task_id: graph_id,
+                approved_digest,
+                action,
+                target_ref,
+                old_oid,
+                new_oid,
+                phase,
+                cleanup_state: parse_cleanup_state(&clean_str)?,
+                reason_code,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn begin_graph_finalization(
+        &mut self,
+        graph_id: &str,
+        approved_digest: &str,
+        action: FinalizeAction,
+        target_ref: &str,
+        old_oid: &str,
+    ) -> Result<String, StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        let fin_id = format!("fin_{}", Uuid::new_v4().simple());
+        let phase = match action {
+            FinalizeAction::Merge => FinalizeState::Merging,
+            FinalizeAction::Discard => FinalizeState::Discarding,
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = match action {
+            FinalizeAction::Merge => tx.execute(
+                "UPDATE graphs
+                 SET finalize_state = ?1, updated_at = ?2
+                 WHERE id = ?3 AND finalize_state = 'pending' AND execution_state = 'ready'",
+                params![phase.as_str(), now_str, graph_id],
+            )?,
+            FinalizeAction::Discard => tx.execute(
+                "UPDATE graphs
+                 SET finalize_state = ?1, updated_at = ?2
+                 WHERE id = ?3 AND finalize_state = 'pending'
+                   AND execution_state IN ('ready', 'needs_brain', 'failed', 'timed_out', 'canceled', 'skipped')",
+                params![phase.as_str(), now_str, graph_id],
+            )?,
+        };
+        if updated != 1 {
+            return Err(StoreError::FinalizeConflict {
+                task_id: graph_id.to_owned(),
+            });
+        }
+        tx.execute(
+            "INSERT INTO finalizations (id, object_type, object_id, approved_digest, action, target_ref, old_oid, new_oid, phase, cleanup_state, reason_code, created_at, updated_at)
+             VALUES (?1, 'graph', ?2, ?3, ?4, ?5, ?6, NULL, ?7, 'none', ?7, ?8, ?8)",
+            params![
+                fin_id,
+                graph_id,
+                approved_digest,
+                action.as_str(),
+                target_ref,
+                old_oid,
+                phase.as_str(),
+                now_str
+            ],
+        )?;
+        tx.commit()?;
+        Ok(fin_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn complete_graph_finalization(
+        &mut self,
+        fin_id: &str,
+        graph_id: &str,
+        to_finalize: FinalizeState,
+        to_cleanup: CleanupState,
+        new_oid: Option<&str>,
+        reason_code: &str,
+        result_task_ids: &[String],
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE finalizations
+             SET phase = ?1,
+                 cleanup_state = ?2,
+                 new_oid = COALESCE(?3, new_oid),
+                 reason_code = ?4,
+                 updated_at = ?5
+             WHERE id = ?6",
+            params![
+                to_finalize.as_str(),
+                to_cleanup.as_str(),
+                new_oid,
+                reason_code,
+                now_str,
+                fin_id
+            ],
+        )?;
+        tx.execute(
+            "UPDATE graphs
+             SET finalize_state = ?1,
+                 reason_code = CASE WHEN ?1 = 'pending' THEN reason_code ELSE ?2 END,
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![to_finalize.as_str(), reason_code, now_str, graph_id],
+        )?;
+        if to_finalize == FinalizeState::Merged {
+            for tid in result_task_ids {
+                tx.execute(
+                    "UPDATE tasks
+                     SET finalize_state = 'merged',
+                         cleanup_state = ?1,
+                         updated_at = ?2
+                     WHERE id = ?3",
+                    params![to_cleanup.as_str(), now_str, tid],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM path_reservations WHERE task_id IN (SELECT id FROM tasks WHERE graph_id = ?1)",
+                params![graph_id],
+            )?;
+        } else if to_finalize == FinalizeState::Discarded {
+            tx.execute(
+                "UPDATE tasks
+                 SET finalize_state = 'discarded',
+                     cleanup_state = ?1,
+                     updated_at = ?2
+                 WHERE graph_id = ?3",
+                params![to_cleanup.as_str(), now_str, graph_id],
+            )?;
+            tx.execute(
+                "DELETE FROM path_reservations WHERE task_id IN (SELECT id FROM tasks WHERE graph_id = ?1)",
+                params![graph_id],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+             VALUES ('graph', ?1, 'graph_finalized', ?2, ?3)",
+            params![
+                graph_id,
+                serde_json::json!({
+                    "finalize_state": to_finalize.as_str(),
+                    "cleanup_state": to_cleanup.as_str(),
+                    "reason_code": reason_code,
+                    "finalization_id": fin_id,
+                })
+                .to_string(),
+                now_str
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_graph(
+        &mut self,
+        graph_id: &str,
+        approved_digest: &str,
+        action: FinalizeAction,
+        target_ref: &str,
+        old_oid: &str,
+        to_finalize: FinalizeState,
+        to_cleanup: CleanupState,
+        new_oid: Option<&str>,
+        reason_code: &str,
+        result_task_ids: &[String],
+    ) -> Result<GraphRecord, StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_fin: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id, phase FROM finalizations
+                 WHERE object_type = 'graph' AND object_id = ?1 AND approved_digest = ?2
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![graph_id, approved_digest],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let graph_fin_str: String = tx
+            .query_row(
+                "SELECT finalize_state FROM graphs WHERE id = ?1",
+                params![graph_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound {
+                entity: "graph",
+                id: graph_id.to_owned(),
+            })?;
+
+        if let Some((_fin_id, phase)) = existing_fin {
+            if phase == to_finalize.as_str() && graph_fin_str == to_finalize.as_str() {
+                tx.commit()?;
+                return self.get_graph_record(graph_id);
+            }
+        }
+
+        let fin_id = format!("fin_{}", Uuid::new_v4().simple());
+        tx.execute(
+            "INSERT INTO finalizations (id, object_type, object_id, approved_digest, action, target_ref, old_oid, new_oid, phase, cleanup_state, reason_code, created_at, updated_at)
+             VALUES (?1, 'graph', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                fin_id,
+                graph_id,
+                approved_digest,
+                action.as_str(),
+                target_ref,
+                old_oid,
+                new_oid,
+                to_finalize.as_str(),
+                to_cleanup.as_str(),
+                reason_code,
+                now_str
+            ],
+        )?;
+        tx.execute(
+            "UPDATE graphs
+             SET finalize_state = ?1,
+                 reason_code = CASE WHEN ?1 = 'pending' THEN reason_code ELSE ?2 END,
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![to_finalize.as_str(), reason_code, now_str, graph_id],
+        )?;
+        if to_finalize == FinalizeState::Merged {
+            for tid in result_task_ids {
+                tx.execute(
+                    "UPDATE tasks
+                     SET finalize_state = 'merged',
+                         cleanup_state = ?1,
+                         updated_at = ?2
+                     WHERE id = ?3",
+                    params![to_cleanup.as_str(), now_str, tid],
+                )?;
+            }
+            tx.execute(
+                "DELETE FROM path_reservations WHERE task_id IN (SELECT id FROM tasks WHERE graph_id = ?1)",
+                params![graph_id],
+            )?;
+        } else if to_finalize == FinalizeState::Discarded {
+            tx.execute(
+                "UPDATE tasks
+                 SET finalize_state = 'discarded',
+                     cleanup_state = ?1,
+                     updated_at = ?2
+                 WHERE graph_id = ?3",
+                params![to_cleanup.as_str(), now_str, graph_id],
+            )?;
+            tx.execute(
+                "DELETE FROM path_reservations WHERE task_id IN (SELECT id FROM tasks WHERE graph_id = ?1)",
+                params![graph_id],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+             VALUES ('graph', ?1, 'graph_finalized', ?2, ?3)",
+            params![
+                graph_id,
+                serde_json::json!({
+                    "finalize_state": to_finalize.as_str(),
+                    "cleanup_state": to_cleanup.as_str(),
+                    "reason_code": reason_code,
+                    "finalization_id": fin_id,
+                })
+                .to_string(),
+                now_str
+            ],
+        )?;
+        tx.commit()?;
+        self.get_graph_record(graph_id)
+    }
+
+    pub fn set_runtime_kv(&mut self, key: &str, value: Option<&str>) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        match value {
+            Some(v) => {
+                let now_str = format_utc(Utc::now());
+                self.conn.execute(
+                    "INSERT INTO runtime_state (key, value, updated_at)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![key, v, now_str],
+                )?;
+            }
+            None => {
+                self.conn
+                    .execute("DELETE FROM runtime_state WHERE key = ?1", params![key])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_runtime_kv(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let val: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM runtime_state WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn list_runtime_kv_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key, value FROM runtime_state WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key ASC",
+        )?;
+        let rows = stmt.query_map(params![prefix], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn set_heartbeat(
+        &mut self,
+        status: &str,
+        now_utc: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(now_utc);
+        let value = serde_json::to_string(&HeartbeatState {
+            status: status.to_owned(),
+            updated_at: now_utc,
+        })?;
+        self.conn.execute(
+            "INSERT INTO runtime_state (key, value, updated_at)
+             VALUES ('scheduler_heartbeat', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![value, now_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_heartbeat(&self) -> Result<Option<HeartbeatState>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM runtime_state WHERE key = 'scheduler_heartbeat'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        raw.map(|s| serde_json::from_str(&s).map_err(StoreError::from))
+            .transpose()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn enqueue_graph_idempotent(
+        &mut self,
+        tool: &str,
+        request_id: &str,
+        graph_spec: &GraphSpec,
+        default_base_oid: &str,
+        defaults: TaskDefaults,
+    ) -> Result<GraphEnqueueOutcome, StoreError> {
+        self.enqueue_graph_idempotent_with_policy(
+            tool,
+            request_id,
+            graph_spec,
+            default_base_oid,
+            defaults,
+            PathConflictPolicy::Serialize,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn enqueue_graph_idempotent_with_policy(
+        &mut self,
+        tool: &str,
+        request_id: &str,
+        graph_spec: &GraphSpec,
+        default_base_oid: &str,
+        defaults: TaskDefaults,
+        policy: PathConflictPolicy,
+    ) -> Result<GraphEnqueueOutcome, StoreError> {
+        self.ensure_writable()?;
+        graph_spec.validate_with_defaults(defaults)?;
+        if let Err(conflict) = validate_graph_write_conflicts(graph_spec) {
+            return Err(StoreError::PathConflict {
+                conflicting_id: format!("{}, {}", conflict.node_a, conflict.node_b),
+                overlap_rule: conflict.overlap_rule,
+            });
+        }
+
+        let canonical = serde_json::to_vec(graph_spec)?;
+        let mut hasher = Sha256::new();
+        for part in [tool.as_bytes(), &canonical, default_base_oid.as_bytes()] {
+            hasher.update((part.len() as u64).to_be_bytes());
+            hasher.update(part);
+        }
+        let payload_sha256 = hex::encode(hasher.finalize());
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT payload_sha256, receipt_json FROM requests WHERE tool = ?1 AND request_id = ?2",
+                params![tool, request_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((stored_sha, receipt_json)) = existing {
+            if stored_sha == payload_sha256 {
+                let mut outcome: GraphEnqueueOutcome = serde_json::from_str(&receipt_json)?;
+                outcome.deduplicated = true;
+                tx.commit()?;
+                return Ok(outcome);
+            }
+            return Err(StoreError::IdempotencyConflict {
+                tool: tool.to_owned(),
+                request_id: request_id.to_owned(),
+            });
+        }
+
+        let repo_exists: Option<String> = tx
+            .query_row(
+                "SELECT id FROM repos WHERE id = ?1",
+                params![graph_spec.repo_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if repo_exists.is_none() {
+            return Err(StoreError::UnknownRepo(graph_spec.repo_id.clone()));
+        }
+
+        if policy == PathConflictPolicy::Reject {
+            for node in &graph_spec.nodes {
+                if node.brief.access == Access::Write {
+                    let node_proj = project_allowed_globs(&node.brief.allowed_globs);
+                    check_repo_write_conflicts_tx(&tx, &graph_spec.repo_id, &node_proj)?;
+                }
+            }
+        }
+
+        let now = Utc::now();
+        let now_str = format_utc(now);
+        let graph_deadline_str = if let Some(secs) = graph_spec.graph_deadline_s {
+            let delta = i64::try_from(secs)
+                .ok()
+                .and_then(TimeDelta::try_seconds)
+                .ok_or_else(|| {
+                    ValidationError::new(
+                        "graph_deadline_s",
+                        "must be a positive supported duration",
+                    )
+                })?;
+            Some(format_utc(now + delta))
+        } else {
+            None
+        };
+
+        let graph_id = format!("g_{}", Uuid::new_v4().simple());
+        let result_node_ids_json = serde_json::to_string(&graph_spec.result_node_ids)?;
+
+        tx.execute(
+            "INSERT INTO graphs (
+                id, repo_id, result_node_ids_json, execution_state, finalize_state,
+                reason_code, deadline_at, revision, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, 'queued', 'pending', 'queued', ?4, 0, ?5, ?5)",
+            params![
+                graph_id,
+                graph_spec.repo_id,
+                result_node_ids_json,
+                graph_deadline_str,
+                now_str
+            ],
+        )?;
+
+        let mut node_task_ids = BTreeMap::new();
+        for node in &graph_spec.nodes {
+            let task_id = format!("t_{}", Uuid::new_v4().simple());
+            let resolved_brief = node.brief.with_defaults(defaults)?;
+            let brief_json = serde_json::to_string(&resolved_brief)?;
+
+            tx.execute(
+                "INSERT INTO tasks (
+                    id, repo_id, graph_id, node_id, brief_json, base_oid, candidate_oid,
+                    execution_state, finalize_state, cleanup_state, reason_code, deadline_at,
+                    quality_repairs, revision, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, 'queued', 'pending', 'none', 'queued', NULL, 0, 0, ?7, ?7)",
+                params![
+                    task_id,
+                    graph_spec.repo_id,
+                    graph_id,
+                    node.node_id,
+                    brief_json,
+                    default_base_oid,
+                    now_str
+                ],
+            )?;
+            node_task_ids.insert(node.node_id.clone(), task_id);
+        }
+
+        for node in &graph_spec.nodes {
+            let to_task_id = &node_task_ids[&node.node_id];
+            for dep in &node.depends_on {
+                let from_task_id = &node_task_ids[dep];
+                tx.execute(
+                    "INSERT OR IGNORE INTO graph_edges (from_task_id, to_task_id, edge_kind) VALUES (?1, ?2, 'depends_on')",
+                    params![from_task_id, to_task_id],
+                )?;
+            }
+            if let Some(base_from) = &node.base_from {
+                let from_task_id = &node_task_ids[base_from];
+                tx.execute(
+                    "INSERT OR IGNORE INTO graph_edges (from_task_id, to_task_id, edge_kind) VALUES (?1, ?2, 'base_from')",
+                    params![from_task_id, to_task_id],
+                )?;
+            }
+            if let Some(review_of) = &node.review_of {
+                let from_task_id = &node_task_ids[review_of];
+                tx.execute(
+                    "INSERT OR IGNORE INTO graph_edges (from_task_id, to_task_id, edge_kind) VALUES (?1, ?2, 'review_of')",
+                    params![from_task_id, to_task_id],
+                )?;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+             VALUES ('graph', ?1, 'graph_enqueued', ?2, ?3)",
+            params![
+                graph_id,
+                serde_json::json!({
+                    "repo_id": graph_spec.repo_id,
+                    "node_count": graph_spec.nodes.len(),
+                })
+                .to_string(),
+                now_str
+            ],
+        )?;
+        let event_seq = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
+
+        let outcome = GraphEnqueueOutcome {
+            graph_id,
+            execution_state: ExecutionState::Queued,
+            node_task_ids,
+            event_seq,
+            deduplicated: false,
+        };
+        let receipt_json = serde_json::to_string(&outcome)?;
+        tx.execute(
+            "INSERT INTO requests (tool, request_id, payload_sha256, receipt_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![tool, request_id, payload_sha256, receipt_json, now_str],
+        )?;
+
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    pub fn get_graph_record(&self, graph_id: &str) -> Result<GraphRecord, StoreError> {
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            u64,
+            String,
+            String,
+        )> = self
+            .conn
+            .query_row(
+                "SELECT id, repo_id, result_node_ids_json, execution_state, finalize_state, reason_code, deadline_at, revision, created_at, updated_at
+                 FROM graphs WHERE id = ?1",
+                params![graph_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (
+            id,
+            repo_id,
+            result_node_ids_json,
+            exec_str,
+            fin_str,
+            reason_code,
+            deadline_str,
+            revision,
+            created_str,
+            updated_str,
+        ) = row.ok_or_else(|| StoreError::NotFound {
+            entity: "graph",
+            id: graph_id.to_owned(),
+        })?;
+
+        let last_event_seq: u64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE object_id = ?1",
+            params![graph_id],
+            |r| r.get(0),
+        )?;
+
+        Ok(GraphRecord {
+            id,
+            repo_id,
+            result_node_ids: serde_json::from_str(&result_node_ids_json)?,
+            execution_state: parse_execution_state(&exec_str)?,
+            finalize_state: parse_finalize_state(&fin_str)?,
+            reason_code,
+            deadline_at: deadline_str
+                .as_deref()
+                .map(|s| parse_utc(s, "graphs.deadline_at"))
+                .transpose()?,
+            revision,
+            last_event_seq,
+            created_at: parse_utc(&created_str, "graphs.created_at")?,
+            updated_at: parse_utc(&updated_str, "graphs.updated_at")?,
+        })
+    }
+
+    pub fn list_graph_tasks(&self, graph_id: &str) -> Result<Vec<TaskRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM tasks WHERE graph_id = ?1 ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![graph_id], |r| r.get::<_, String>(0))?;
+        let mut tasks = Vec::new();
+        for row in rows {
+            tasks.push(self.get_task_record(&row?)?);
+        }
+        Ok(tasks)
+    }
+
+    pub fn list_graph_edges(&self, graph_id: &str) -> Result<Vec<GraphEdgeRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ge.from_task_id, ge.to_task_id, ge.edge_kind
+             FROM graph_edges ge
+             JOIN tasks t ON t.id = ge.to_task_id
+             WHERE t.graph_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![graph_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut edges = Vec::new();
+        for row in rows {
+            let (from_task_id, to_task_id, kind_str) = row?;
+            let edge_kind = match kind_str.as_str() {
+                "depends_on" => GraphEdgeKind::DependsOn,
+                "base_from" => GraphEdgeKind::BaseFrom,
+                "review_of" => GraphEdgeKind::ReviewOf,
+                other => {
+                    return Err(StoreError::CorruptData {
+                        field: "graph_edges.edge_kind",
+                        detail: other.to_owned(),
+                    })
+                }
+            };
+            edges.push(GraphEdgeRecord {
+                from_task_id,
+                to_task_id,
+                edge_kind,
+            });
+        }
+        Ok(edges)
+    }
+
+    pub fn find_runnable_tasks(
+        &mut self,
+        now_utc: DateTime<Utc>,
+        defaults: TaskDefaults,
+    ) -> Result<Vec<TaskRecord>, StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(now_utc);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut candidate_ids = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT t.id, t.brief_json, t.deadline_at, t.graph_id
+                 FROM tasks t
+                 WHERE t.execution_state = 'queued'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM graph_edges ge
+                       JOIN tasks up ON up.id = ge.from_task_id
+                       WHERE ge.to_task_id = t.id
+                         AND NOT (
+                             up.execution_state = 'ready'
+                             OR (
+                                 ge.edge_kind = 'review_of'
+                                 AND up.execution_state = 'reviewing'
+                                 AND up.candidate_oid IS NOT NULL
+                             )
+                         )
+                   )
+                 ORDER BY t.created_at ASC, t.rowid ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                candidate_ids.push(row?);
+            }
+        }
+
+        let mut ids_to_return = Vec::with_capacity(candidate_ids.len());
+        let mut graph_ids_to_activate = BTreeSet::new();
+        for (task_id, brief_json, deadline_opt, graph_id_opt) in candidate_ids {
+            if deadline_opt.is_none() {
+                let brief: TaskBrief = serde_json::from_str(&brief_json)?;
+                let deadline_secs = brief.task_deadline_s.unwrap_or(defaults.task_deadline_s);
+                let delta = i64::try_from(deadline_secs)
+                    .ok()
+                    .and_then(TimeDelta::try_seconds)
+                    .ok_or_else(|| {
+                        ValidationError::new(
+                            "task_deadline_s",
+                            "must be a positive supported duration",
+                        )
+                    })?;
+                let deadline_str = format_utc(now_utc + delta);
+                tx.execute(
+                    "UPDATE tasks SET deadline_at = ?1, updated_at = ?2 WHERE id = ?3 AND deadline_at IS NULL",
+                    params![deadline_str, now_str, task_id],
+                )?;
+            }
+            if let Some(gid) = graph_id_opt {
+                graph_ids_to_activate.insert(gid);
+            }
+            ids_to_return.push(task_id);
+        }
+
+        for gid in graph_ids_to_activate {
+            tx.execute(
+                "UPDATE graphs
+                 SET execution_state = 'running',
+                     reason_code = 'running',
+                     revision = revision + 1,
+                     updated_at = ?1
+                 WHERE id = ?2 AND execution_state = 'queued'",
+                params![now_str, gid],
+            )?;
+        }
+
+        tx.commit()?;
+
+        let mut records = Vec::with_capacity(ids_to_return.len());
+        for id in ids_to_return {
+            records.push(self.get_task_record(&id)?);
+        }
+        Ok(records)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn claim_runnable_tasks(
+        &mut self,
+        now_utc: DateTime<Utc>,
+        defaults: TaskDefaults,
+        mut sol_slots: usize,
+        mut hyd_slots: usize,
+    ) -> Result<Vec<TaskRecord>, StoreError> {
+        self.ensure_writable()?;
+        if sol_slots == 0 && hyd_slots == 0 {
+            return Ok(Vec::new());
+        }
+        let now_str = format_utc(now_utc);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        #[allow(clippy::type_complexity)]
+        let mut candidate_rows: Vec<(
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            u64,
+        )> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT t.id, t.repo_id, t.brief_json, t.deadline_at, t.graph_id, t.revision
+                 FROM tasks t
+                 WHERE t.execution_state = 'queued'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM graph_edges ge
+                       JOIN tasks up ON up.id = ge.from_task_id
+                       WHERE ge.to_task_id = t.id
+                         AND NOT (
+                             up.execution_state = 'ready'
+                             OR (
+                                 ge.edge_kind = 'review_of'
+                                 AND up.execution_state = 'reviewing'
+                                 AND up.candidate_oid IS NOT NULL
+                             )
+                         )
+                   )
+                 ORDER BY t.created_at ASC, t.rowid ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?;
+            for row in rows {
+                candidate_rows.push(row?);
+            }
+        }
+
+        let mut claimed_ids = Vec::new();
+        let mut graph_ids_to_activate = BTreeSet::new();
+
+        for (task_id, repo_id, brief_json, deadline_opt, graph_id_opt, revision) in candidate_rows {
+            if sol_slots == 0 && hyd_slots == 0 {
+                break;
+            }
+            let brief: TaskBrief = serde_json::from_str(&brief_json)?;
+            match brief.access {
+                Access::Read => {
+                    if hyd_slots == 0 {
+                        continue;
+                    }
+                    hyd_slots -= 1;
+                }
+                Access::Write => {
+                    if sol_slots == 0 {
+                        continue;
+                    }
+                    let projections = project_allowed_globs(&brief.allowed_globs);
+                    let mut existing_res = Vec::new();
+                    {
+                        let mut stmt = tx.prepare(
+                            "SELECT normalized_path, task_id FROM path_reservations WHERE repo_id = ?1",
+                        )?;
+                        let rows = stmt.query_map(params![repo_id], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })?;
+                        for row in rows {
+                            existing_res.push(row?);
+                        }
+                    }
+
+                    let mut blocked = false;
+                    for (reserved_path, holder_task_id) in existing_res {
+                        let holder_proj = [projection_from_reserved(&reserved_path)];
+                        if find_overlapping_projection(&projections, &holder_proj).is_some() {
+                            if graph_id_opt.is_some()
+                                && is_base_from_ancestor_tx(&tx, &holder_task_id, &task_id)?
+                            {
+                                continue;
+                            }
+                            blocked = true;
+                            break;
+                        }
+                    }
+                    if blocked {
+                        continue;
+                    }
+
+                    for proj in &projections {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO path_reservations (repo_id, normalized_path, task_id, created_at)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![repo_id, proj.prefix, task_id, now_str],
+                        )?;
+                    }
+                    sol_slots -= 1;
+                }
+            }
+
+            if deadline_opt.is_none() {
+                let deadline_secs = brief.task_deadline_s.unwrap_or(defaults.task_deadline_s);
+                let delta = i64::try_from(deadline_secs)
+                    .ok()
+                    .and_then(TimeDelta::try_seconds)
+                    .ok_or_else(|| {
+                        ValidationError::new(
+                            "task_deadline_s",
+                            "must be a positive supported duration",
+                        )
+                    })?;
+                let deadline_str = format_utc(now_utc + delta);
+                tx.execute(
+                    "UPDATE tasks SET deadline_at = ?1, updated_at = ?2 WHERE id = ?3 AND deadline_at IS NULL",
+                    params![deadline_str, now_str, task_id],
+                )?;
+            }
+
+            let updated = tx.execute(
+                "UPDATE tasks
+                 SET execution_state = 'running',
+                     reason_code = 'dispatched_to_worker',
+                     revision = revision + 1,
+                     updated_at = ?1
+                 WHERE id = ?2 AND revision = ?3 AND execution_state = 'queued'",
+                params![now_str, task_id, revision],
+            )?;
+            if updated == 1 {
+                tx.execute(
+                    "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+                     VALUES ('task', ?1, 'task_state_changed', ?2, ?3)",
+                    params![
+                        task_id,
+                        serde_json::json!({
+                            "from": "queued",
+                            "to": "running",
+                            "reason_code": "dispatched_to_worker",
+                            "revision": revision + 1
+                        })
+                        .to_string(),
+                        now_str
+                    ],
+                )?;
+                if let Some(gid) = graph_id_opt {
+                    graph_ids_to_activate.insert(gid);
+                }
+                claimed_ids.push(task_id);
+            }
+        }
+
+        for gid in graph_ids_to_activate {
+            tx.execute(
+                "UPDATE graphs
+                 SET execution_state = 'running',
+                     reason_code = 'running',
+                     revision = revision + 1,
+                     updated_at = ?1
+                 WHERE id = ?2 AND execution_state = 'queued'",
+                params![now_str, gid],
+            )?;
+        }
+
+        tx.commit()?;
+
+        let mut records = Vec::with_capacity(claimed_ids.len());
+        for id in claimed_ids {
+            records.push(self.get_task_record(&id)?);
+        }
+        Ok(records)
+    }
+
+    pub fn propagate_skipped_dependents(
+        &mut self,
+        graph_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut skipped = Vec::new();
+
+        loop {
+            let mut batch = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT t.id, t.revision
+                     FROM tasks t
+                     WHERE t.graph_id = ?1
+                       AND t.execution_state = 'queued'
+                       AND EXISTS (
+                           SELECT 1 FROM graph_edges ge
+                           JOIN tasks up ON up.id = ge.from_task_id
+                           WHERE ge.to_task_id = t.id
+                             AND up.execution_state IN ('failed', 'needs_brain', 'timed_out', 'canceled', 'skipped')
+                       )",
+                )?;
+                let rows = stmt.query_map(params![graph_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?))
+                })?;
+                for row in rows {
+                    batch.push(row?);
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            for (task_id, rev) in batch {
+                let updated = tx.execute(
+                    "UPDATE tasks
+                     SET execution_state = 'skipped',
+                         reason_code = 'upstream_not_ready',
+                         revision = revision + 1,
+                         updated_at = ?1
+                     WHERE id = ?2 AND revision = ?3 AND execution_state = 'queued'",
+                    params![now_str, task_id, rev],
+                )?;
+                if updated == 1 {
+                    tx.execute(
+                        "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+                         VALUES ('task', ?1, 'task_state_changed', ?2, ?3)",
+                        params![
+                            task_id,
+                            serde_json::json!({
+                                "from": "queued",
+                                "to": "skipped",
+                                "reason_code": "upstream_not_ready",
+                                "revision": rev + 1
+                            })
+                            .to_string(),
+                            now_str
+                        ],
+                    )?;
+                    skipped.push(task_id);
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(skipped)
+    }
+
+    pub fn refresh_graph_state(
+        &mut self,
+        graph_id: &str,
+    ) -> Result<Option<GraphRecord>, StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let row: Option<(String, u64)> = tx
+            .query_row(
+                "SELECT execution_state, revision FROM graphs WHERE id = ?1",
+                params![graph_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (exec_str, revision) = row.ok_or_else(|| StoreError::NotFound {
+            entity: "graph",
+            id: graph_id.to_owned(),
+        })?;
+        let current_state = parse_execution_state(&exec_str)?;
+        if current_state.is_terminal() {
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        let mut states = Vec::new();
+        {
+            let mut stmt = tx.prepare("SELECT execution_state FROM tasks WHERE graph_id = ?1")?;
+            let rows = stmt.query_map(params![graph_id], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                states.push(parse_execution_state(&row?)?);
+            }
+        }
+
+        let agg = aggregate_graph_execution_state(states);
+        if agg.is_terminal() {
+            let reason = match agg {
+                ExecutionState::Ready => "all_nodes_ready",
+                ExecutionState::Canceled => "graph_canceled",
+                ExecutionState::TimedOut => "graph_timed_out",
+                ExecutionState::NeedsBrain => "node_needs_brain",
+                ExecutionState::Failed => "node_failed",
+                ExecutionState::Skipped => "node_skipped",
+                _ => "terminal",
+            };
+            let updated = tx.execute(
+                "UPDATE graphs
+                 SET execution_state = ?1,
+                     reason_code = ?2,
+                     revision = revision + 1,
+                     updated_at = ?3
+                 WHERE id = ?4 AND revision = ?5",
+                params![agg.as_str(), reason, now_str, graph_id, revision],
+            )?;
+            if updated == 1 {
+                tx.execute(
+                    "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+                     VALUES ('graph', ?1, 'graph_terminal', ?2, ?3)",
+                    params![
+                        graph_id,
+                        serde_json::json!({
+                            "execution_state": agg.as_str(),
+                            "reason_code": reason,
+                            "revision": revision + 1
+                        })
+                        .to_string(),
+                        now_str
+                    ],
+                )?;
+                tx.commit()?;
+                return self.get_graph_record(graph_id).map(Some);
+            }
+        } else if agg == ExecutionState::Running && current_state == ExecutionState::Queued {
+            tx.execute(
+                "UPDATE graphs
+                 SET execution_state = 'running',
+                     reason_code = 'running',
+                     revision = revision + 1,
+                     updated_at = ?1
+                 WHERE id = ?2 AND revision = ?3",
+                params![now_str, graph_id, revision],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(None)
+    }
+
+    pub fn cancel_graph(
+        &mut self,
+        graph_id: &str,
+        reason: Option<&str>,
+    ) -> Result<(bool, ExecutionState, Vec<String>), StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(Utc::now());
+        let reason_str = reason.unwrap_or("user_canceled");
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let row: Option<(String, u64)> = tx
+            .query_row(
+                "SELECT execution_state, revision FROM graphs WHERE id = ?1",
+                params![graph_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (graph_exec_str, graph_rev) = row.ok_or_else(|| StoreError::NotFound {
+            entity: "graph",
+            id: graph_id.to_owned(),
+        })?;
+        let graph_state = parse_execution_state(&graph_exec_str)?;
+        if graph_state.is_terminal() {
+            tx.commit()?;
+            return Ok((false, graph_state, Vec::new()));
+        }
+
+        let mut live_tasks = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, execution_state, revision
+                 FROM tasks
+                 WHERE graph_id = ?1 AND execution_state IN ('queued', 'running', 'verifying', 'reviewing')",
+            )?;
+            let rows = stmt.query_map(params![graph_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, u64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                live_tasks.push(row?);
+            }
+        }
+
+        let mut running_task_ids = Vec::new();
+        let mut any_canceled = false;
+        for (task_id, state_str, rev) in live_tasks {
+            let state = parse_execution_state(&state_str)?;
+            if matches!(
+                state,
+                ExecutionState::Running | ExecutionState::Verifying | ExecutionState::Reviewing
+            ) {
+                running_task_ids.push(task_id.clone());
+            }
+            let updated = tx.execute(
+                "UPDATE tasks
+                 SET execution_state = 'canceled',
+                     reason_code = ?1,
+                     revision = revision + 1,
+                     updated_at = ?2
+                 WHERE id = ?3 AND revision = ?4",
+                params![reason_str, now_str, task_id, rev],
+            )?;
+            if updated == 1 {
+                any_canceled = true;
+                tx.execute(
+                    "DELETE FROM path_reservations WHERE task_id = ?1",
+                    params![task_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+                     VALUES ('task', ?1, 'task_state_changed', ?2, ?3)",
+                    params![
+                        task_id,
+                        serde_json::json!({
+                            "from": state_str,
+                            "to": "canceled",
+                            "reason_code": reason_str,
+                            "revision": rev + 1
+                        })
+                        .to_string(),
+                        now_str
+                    ],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        let _ = self.refresh_graph_state(graph_id)?;
+        let latest = self.get_graph_record(graph_id)?;
+        let _ = graph_rev;
+        Ok((any_canceled, latest.execution_state, running_task_ids))
+    }
+
+    pub fn timeout_expired_graphs(
+        &mut self,
+        now_utc: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(now_utc);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut expired_graphs = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM graphs
+                 WHERE execution_state IN ('queued', 'running')
+                   AND deadline_at IS NOT NULL
+                   AND deadline_at <= ?1",
+            )?;
+            let rows = stmt.query_map(params![now_str], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                expired_graphs.push(row?);
+            }
+        }
+
+        let mut running_to_cancel = Vec::new();
+        for graph_id in &expired_graphs {
+            let mut live_tasks = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT id, execution_state, revision
+                     FROM tasks
+                     WHERE graph_id = ?1 AND execution_state IN ('queued', 'running', 'verifying', 'reviewing')",
+                )?;
+                let rows = stmt.query_map(params![graph_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u64>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    live_tasks.push(row?);
+                }
+            }
+            for (task_id, state_str, rev) in live_tasks {
+                let state = parse_execution_state(&state_str)?;
+                if matches!(
+                    state,
+                    ExecutionState::Running | ExecutionState::Verifying | ExecutionState::Reviewing
+                ) {
+                    running_to_cancel.push(task_id.clone());
+                }
+                let updated = tx.execute(
+                    "UPDATE tasks
+                     SET execution_state = 'timed_out',
+                         reason_code = 'graph_deadline_exceeded',
+                         revision = revision + 1,
+                         updated_at = ?1
+                     WHERE id = ?2 AND revision = ?3",
+                    params![now_str, task_id, rev],
+                )?;
+                if updated == 1 {
+                    tx.execute(
+                        "DELETE FROM path_reservations WHERE task_id = ?1",
+                        params![task_id],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+                         VALUES ('task', ?1, 'task_state_changed', ?2, ?3)",
+                        params![
+                            task_id,
+                            serde_json::json!({
+                                "from": state_str,
+                                "to": "timed_out",
+                                "reason_code": "graph_deadline_exceeded",
+                                "revision": rev + 1
+                            })
+                            .to_string(),
+                            now_str
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        tx.commit()?;
+
+        for graph_id in expired_graphs {
+            let _ = self.refresh_graph_state(&graph_id)?;
+        }
+
+        Ok(running_to_cancel)
+    }
+
+    pub fn get_latest_task_artifact(
+        &self,
+        task_id: &str,
+        kind: &str,
+    ) -> Result<Option<ArtifactRecord>, StoreError> {
+        #[allow(clippy::type_complexity)]
+        let row: Option<(String, String, String, String, String, i64, Option<String>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT id, task_id, kind, rel_path, sha256, byte_len, candidate_oid, read_lease_count
+                 FROM artifacts
+                 WHERE task_id = ?1 AND kind = ?2
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 1",
+                params![task_id, kind],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        Ok(row.map(
+            |(id, task_id, kind, rel_path, sha256, byte_len, candidate_oid, read_lease_count)| {
+                ArtifactRecord {
+                    id,
+                    task_id,
+                    kind,
+                    rel_path,
+                    sha256,
+                    byte_len: u64::try_from(byte_len).unwrap_or(0),
+                    candidate_oid,
+                    read_lease_count,
+                }
+            },
+        ))
+    }
+
+    pub fn acquire_artifact_lease(&mut self, artifact_id: &str) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let updated = self.conn.execute(
+            "UPDATE artifacts SET read_lease_count = read_lease_count + 1 WHERE id = ?1",
+            params![artifact_id],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::NotFound {
+                entity: "artifact",
+                id: artifact_id.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn release_artifact_lease(&mut self, artifact_id: &str) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        self.conn.execute(
+            "UPDATE artifacts SET read_lease_count = MAX(0, read_lease_count - 1) WHERE id = ?1",
+            params![artifact_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn acquire_worktree_lease(&mut self, task_id: &str) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let updated = self.conn.execute(
+            "UPDATE worktrees SET read_refcount = read_refcount + 1 WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound {
+                entity: "worktree",
+                id: task_id.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn release_worktree_lease(&mut self, task_id: &str) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        self.conn.execute(
+            "UPDATE worktrees SET read_refcount = MAX(0, read_refcount - 1) WHERE task_id = ?1",
+            params![task_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn has_active_read_leases(&self, task_id: &str) -> Result<bool, StoreError> {
+        let wt_leases: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(read_refcount), 0) FROM worktrees WHERE task_id = ?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if wt_leases > 0 {
+            return Ok(true);
+        }
+
+        let art_leases: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(read_lease_count), 0) FROM artifacts WHERE task_id = ?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if art_leases > 0 {
+            return Ok(true);
+        }
+
+        let active_downstream: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*)
+                 FROM graph_edges ge
+                 JOIN tasks down ON down.id = ge.to_task_id
+                 WHERE ge.from_task_id = ?1
+                   AND down.execution_state IN ('queued', 'running', 'verifying', 'reviewing')",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(active_downstream > 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_review_run(
+        &mut self,
+        task_id: &str,
+        candidate_oid: &str,
+        input_digest: &str,
+        reviewer: Worker,
+        verdict: &str,
+        deadline_at: DateTime<Utc>,
+        evidence_artifact_id: Option<&str>,
+    ) -> Result<String, StoreError> {
+        self.ensure_writable()?;
+        let id = format!("rev_{}", Uuid::new_v4().simple());
+        let now_str = format_utc(Utc::now());
+        self.conn.execute(
+            "INSERT INTO review_runs (
+                id, task_id, candidate_oid, input_digest, reviewer, verdict,
+                deadline_at, evidence_artifact_id, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                task_id,
+                candidate_oid,
+                input_digest,
+                reviewer.as_str(),
+                verdict,
+                format_utc(deadline_at),
+                evidence_artifact_id,
+                now_str
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn get_latest_review_run(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<ReviewRunRecord>, StoreError> {
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            String,
+        )> = self
+            .conn
+            .query_row(
+                "SELECT id, task_id, candidate_oid, input_digest, reviewer, verdict, deadline_at, evidence_artifact_id, created_at
+                 FROM review_runs
+                 WHERE task_id = ?1
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 1",
+                params![task_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(
+            |(
+                id,
+                task_id,
+                candidate_oid,
+                input_digest,
+                reviewer_str,
+                verdict,
+                deadline_str,
+                evidence_artifact_id,
+                created_str,
+            )| {
+                let reviewer = parse_worker(&reviewer_str)?;
+                Ok(ReviewRunRecord {
+                    id,
+                    task_id,
+                    candidate_oid,
+                    input_digest,
+                    reviewer,
+                    verdict,
+                    deadline_at: parse_utc(&deadline_str, "review_runs.deadline_at")?,
+                    evidence_artifact_id,
+                    created_at: parse_utc(&created_str, "review_runs.created_at")?,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    pub fn set_second_review_meta(
+        &mut self,
+        task_id: &str,
+        meta: &SecondReviewMeta,
+    ) -> Result<(), StoreError> {
+        let val = serde_json::to_string(meta)?;
+        self.set_runtime_kv(&format!("second_review_meta:{task_id}"), Some(&val))
+    }
+
+    pub fn get_second_review_meta(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<SecondReviewMeta>, StoreError> {
+        let Some(raw) = self.get_runtime_kv(&format!("second_review_meta:{task_id}"))? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_str(&raw)?))
+    }
+
+    pub fn get_breaker(
+        &self,
+        key: &BreakerKey,
+    ) -> Result<Option<ChannelBreakerRecord>, StoreError> {
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            u32,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        )> = self
+            .conn
+            .query_row(
+                "SELECT state, consecutive_failures, open_until, probe_lease_owner, probe_lease_expires_at, last_failure_class, updated_at
+                 FROM channel_breakers
+                 WHERE channel = ?1 AND provider = ?2 AND model = ?3",
+                params![key.channel, key.provider, key.model],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(
+            |(
+                state,
+                consecutive_failures,
+                open_until_str,
+                probe_lease_owner,
+                probe_lease_expires_str,
+                last_failure_str,
+                updated_str,
+            )| {
+                Ok(ChannelBreakerRecord {
+                    channel: key.channel.clone(),
+                    provider: key.provider.clone(),
+                    model: key.model.clone(),
+                    state,
+                    consecutive_failures,
+                    open_until: open_until_str
+                        .as_deref()
+                        .map(|s| parse_utc(s, "channel_breakers.open_until"))
+                        .transpose()?,
+                    probe_lease_owner,
+                    probe_lease_expires_at: probe_lease_expires_str
+                        .as_deref()
+                        .map(|s| parse_utc(s, "channel_breakers.probe_lease_expires_at"))
+                        .transpose()?,
+                    last_failure_class: last_failure_str
+                        .as_deref()
+                        .map(parse_failure_class)
+                        .transpose()?,
+                    updated_at: parse_utc(&updated_str, "channel_breakers.updated_at")?,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    pub fn acquire_breaker_permit(
+        &mut self,
+        key: &BreakerKey,
+        attempt_id: &str,
+        lease_duration_s: u64,
+        now_utc: DateTime<Utc>,
+    ) -> Result<BreakerPermit, StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(now_utc);
+        let lease_delta = TimeDelta::seconds(i64::try_from(lease_duration_s.max(1)).unwrap_or(600));
+        let lease_expires_str = format_utc(now_utc + lease_delta);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = tx
+            .query_row(
+                "SELECT state, open_until, probe_lease_owner, probe_lease_expires_at, last_failure_class
+                 FROM channel_breakers
+                 WHERE channel = ?1 AND provider = ?2 AND model = ?3",
+                params![key.channel, key.provider, key.model],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+
+        let Some((state, open_until_str, owner_opt, expires_str, last_fail_str)) = row else {
+            tx.commit()?;
+            return Ok(BreakerPermit::Closed);
+        };
+
+        let last_failure_class = last_fail_str
+            .as_deref()
+            .map(parse_failure_class)
+            .transpose()?;
+
+        match state.as_str() {
+            "closed" => {
+                tx.commit()?;
+                Ok(BreakerPermit::Closed)
+            }
+            "open" => {
+                if let Some(until_str) = open_until_str {
+                    let until = parse_utc(&until_str, "channel_breakers.open_until")?;
+                    if now_utc < until {
+                        tx.commit()?;
+                        return Ok(BreakerPermit::Open {
+                            open_until: until,
+                            last_failure_class,
+                        });
+                    }
+                }
+                tx.execute(
+                    "UPDATE channel_breakers
+                     SET state = 'half_open',
+                         probe_lease_owner = ?1,
+                         probe_lease_expires_at = ?2,
+                         probe_lease_id = ?1,
+                         updated_at = ?3
+                     WHERE channel = ?4 AND provider = ?5 AND model = ?6",
+                    params![
+                        attempt_id,
+                        lease_expires_str,
+                        now_str,
+                        key.channel,
+                        key.provider,
+                        key.model
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(BreakerPermit::HalfOpenProbe)
+            }
+            "half_open" => {
+                if let (Some(owner), Some(exp_str)) = (owner_opt, expires_str) {
+                    let exp = parse_utc(&exp_str, "channel_breakers.probe_lease_expires_at")?;
+                    if now_utc < exp {
+                        tx.commit()?;
+                        return Ok(BreakerPermit::ProbeInProgress {
+                            lease_owner: owner,
+                            lease_expires_at: exp,
+                        });
+                    }
+                }
+                tx.execute(
+                    "UPDATE channel_breakers
+                     SET state = 'half_open',
+                         probe_lease_owner = ?1,
+                         probe_lease_expires_at = ?2,
+                         probe_lease_id = ?1,
+                         updated_at = ?3
+                     WHERE channel = ?4 AND provider = ?5 AND model = ?6",
+                    params![
+                        attempt_id,
+                        lease_expires_str,
+                        now_str,
+                        key.channel,
+                        key.provider,
+                        key.model
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(BreakerPermit::HalfOpenProbe)
+            }
+            other => Err(StoreError::CorruptData {
+                field: "channel_breakers.state",
+                detail: other.to_owned(),
+            }),
+        }
+    }
+
+    pub fn record_breaker_success(
+        &mut self,
+        key: &BreakerKey,
+        now_utc: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(now_utc);
+        self.conn.execute(
+            "INSERT INTO channel_breakers (
+                channel, provider, model, state, consecutive_failures,
+                open_until, probe_lease_id, probe_lease_owner, probe_lease_expires_at,
+                last_failure_class, updated_at
+             ) VALUES (?1, ?2, ?3, 'closed', 0, NULL, NULL, NULL, NULL, NULL, ?4)
+             ON CONFLICT(channel, provider, model) DO UPDATE SET
+                state = 'closed',
+                consecutive_failures = 0,
+                open_until = NULL,
+                probe_lease_id = NULL,
+                probe_lease_owner = NULL,
+                probe_lease_expires_at = NULL,
+                last_failure_class = NULL,
+                updated_at = excluded.updated_at",
+            params![key.channel, key.provider, key.model, now_str],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_breaker_failure(
+        &mut self,
+        key: &BreakerKey,
+        failure_class: FailureClass,
+        retry_after_s: Option<u64>,
+        cfg: &BreakerConfig,
+        now_utc: DateTime<Utc>,
+    ) -> Result<ChannelBreakerRecord, StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(now_utc);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing: Option<(String, u32)> = tx
+            .query_row(
+                "SELECT state, consecutive_failures
+                 FROM channel_breakers
+                 WHERE channel = ?1 AND provider = ?2 AND model = ?3",
+                params![key.channel, key.provider, key.model],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (prev_state, prev_failures) = existing.unwrap_or_else(|| ("closed".to_owned(), 0));
+        let next_failures = prev_failures.saturating_add(1);
+
+        let (next_state, open_until) = match failure_class {
+            FailureClass::PaymentRequired402 => {
+                let delta =
+                    TimeDelta::seconds(i64::try_from(cfg.payment_cooldown_s.max(1)).unwrap_or(600));
+                ("open", Some(now_utc + delta))
+            }
+            FailureClass::RateLimited429 => {
+                let secs = retry_after_s.unwrap_or(cfg.rate_limit_default_s).max(1);
+                let delta = TimeDelta::seconds(i64::try_from(secs).unwrap_or(60));
+                ("open", Some(now_utc + delta))
+            }
+            FailureClass::Timeout | FailureClass::Disconnected => {
+                if prev_state == "half_open" || next_failures >= cfg.transient_failures_to_open {
+                    let delta = TimeDelta::seconds(
+                        i64::try_from(cfg.transient_cooldown_s.max(1)).unwrap_or(120),
+                    );
+                    ("open", Some(now_utc + delta))
+                } else {
+                    ("closed", None)
+                }
+            }
+            _ => {
+                if prev_state == "half_open" {
+                    let delta = TimeDelta::seconds(
+                        i64::try_from(cfg.transient_cooldown_s.max(1)).unwrap_or(120),
+                    );
+                    ("open", Some(now_utc + delta))
+                } else {
+                    ("closed", None)
+                }
+            }
+        };
+
+        let open_until_str = open_until.map(format_utc);
+        tx.execute(
+            "INSERT INTO channel_breakers (
+                channel, provider, model, state, consecutive_failures,
+                open_until, probe_lease_id, probe_lease_owner, probe_lease_expires_at,
+                last_failure_class, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, ?7, ?8)
+             ON CONFLICT(channel, provider, model) DO UPDATE SET
+                state = excluded.state,
+                consecutive_failures = excluded.consecutive_failures,
+                open_until = excluded.open_until,
+                probe_lease_id = NULL,
+                probe_lease_owner = NULL,
+                probe_lease_expires_at = NULL,
+                last_failure_class = excluded.last_failure_class,
+                updated_at = excluded.updated_at",
+            params![
+                key.channel,
+                key.provider,
+                key.model,
+                next_state,
+                next_failures,
+                open_until_str,
+                failure_class.as_str(),
+                now_str
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(ChannelBreakerRecord {
+            channel: key.channel.clone(),
+            provider: key.provider.clone(),
+            model: key.model.clone(),
+            state: next_state.to_owned(),
+            consecutive_failures: next_failures,
+            open_until,
+            probe_lease_owner: None,
+            probe_lease_expires_at: None,
+            last_failure_class: Some(failure_class),
+            updated_at: now_utc,
+        })
+    }
+
+    pub fn release_probe_lease(
+        &mut self,
+        key: &BreakerKey,
+        attempt_id: &str,
+        now_utc: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(now_utc);
+        self.conn.execute(
+            "UPDATE channel_breakers
+             SET probe_lease_owner = NULL,
+                 probe_lease_expires_at = NULL,
+                 probe_lease_id = NULL,
+                 updated_at = ?1
+             WHERE channel = ?2 AND provider = ?3 AND model = ?4 AND probe_lease_owner = ?5",
+            params![now_str, key.channel, key.provider, key.model, attempt_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_breaker_open_until(
+        &mut self,
+        key: &BreakerKey,
+        open_until: DateTime<Utc>,
+        now_utc: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        self.conn.execute(
+            "UPDATE channel_breakers
+             SET open_until = ?1,
+                 updated_at = ?2
+             WHERE channel = ?3 AND provider = ?4 AND model = ?5",
+            params![
+                format_utc(open_until),
+                format_utc(now_utc),
+                key.channel,
+                key.provider,
+                key.model
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn ensure_writable(&self) -> Result<(), StoreError> {
+        if self.readonly {
+            return Err(StoreError::ReadOnly);
+        }
+        Ok(())
+    }
+}
+
+pub fn issue_graph_decision_token(binding: &GraphDecisionBinding) -> String {
+    let mut hasher = Sha256::new();
+    let rev_bytes = binding.revision.to_be_bytes();
+    let count_bytes = (binding.result_heads.len() as u64).to_be_bytes();
+    for part in [
+        b"orch_graph_decision_v1".as_slice(),
+        binding.graph_id.as_bytes(),
+        &rev_bytes,
+        &count_bytes,
+        binding.target_ref.as_bytes(),
+        binding.old_target_oid.as_bytes(),
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    for head in &binding.result_heads {
+        for part in [
+            head.node_id.as_bytes(),
+            head.task_id.as_bytes(),
+            head.candidate_oid.as_bytes(),
+        ] {
+            hasher.update((part.len() as u64).to_be_bytes());
+            hasher.update(part);
+        }
+    }
+    format!("dtg_{}", hex::encode(hasher.finalize()))
+}
+
+pub fn verify_graph_decision_token(token: &str, binding: &GraphDecisionBinding) -> bool {
+    let expected = issue_graph_decision_token(binding);
+    let a = token.as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_repo_write_conflicts_tx(
+    tx: &rusqlite::Transaction<'_>,
+    repo_id: &str,
+    new_proj: &[PathProjection],
+) -> Result<(), StoreError> {
+    let mut reserved = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare("SELECT normalized_path, task_id FROM path_reservations WHERE repo_id = ?1")?;
+        let rows = stmt.query_map(params![repo_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            reserved.push(row?);
+        }
+    }
+    for (norm_path, holder_task_id) in reserved {
+        let holder_proj = [projection_from_reserved(&norm_path)];
+        if let Some((pa, pb)) = find_overlapping_projection(new_proj, &holder_proj) {
+            return Err(StoreError::PathConflict {
+                conflicting_id: holder_task_id,
+                overlap_rule: format_overlap_rule(pa, pb),
+            });
+        }
+    }
+
+    let mut queued = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, brief_json FROM tasks WHERE repo_id = ?1 AND execution_state = 'queued'",
+        )?;
+        let rows = stmt.query_map(params![repo_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            queued.push(row?);
+        }
+    }
+    for (queued_id, brief_json) in queued {
+        let brief: TaskBrief = serde_json::from_str(&brief_json)?;
+        if brief.access == Access::Write {
+            let queued_proj = project_allowed_globs(&brief.allowed_globs);
+            if let Some((pa, pb)) = find_overlapping_projection(new_proj, &queued_proj) {
+                return Err(StoreError::PathConflict {
+                    conflicting_id: queued_id,
+                    overlap_rule: format_overlap_rule(pa, pb),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_base_from_ancestor_tx(
+    tx: &rusqlite::Transaction<'_>,
+    ancestor_task_id: &str,
+    task_id: &str,
+) -> Result<bool, StoreError> {
+    let mut current = task_id.to_owned();
+    for _ in 0..256 {
+        let parent: Option<String> = tx
+            .query_row(
+                "SELECT from_task_id FROM graph_edges WHERE to_task_id = ?1 AND edge_kind = 'base_from' LIMIT 1",
+                params![current],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(p) = parent else {
+            return Ok(false);
+        };
+        if p == ancestor_task_id {
+            return Ok(true);
+        }
+        current = p;
+    }
+    Ok(false)
+}
+
+pub fn issue_decision_token(binding: &DecisionBinding) -> String {
+    let mut hasher = Sha256::new();
+    for part in [
+        binding.task_id.as_bytes(),
+        &binding.revision.to_be_bytes(),
+        binding.candidate_oid.as_bytes(),
+        binding.target_ref.as_bytes(),
+        binding.target_oid.as_bytes(),
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    format!("dec_{}", hex::encode(hasher.finalize()))
+}
+
+pub fn verify_decision_token(token: &str, binding: &DecisionBinding) -> bool {
+    let expected = issue_decision_token(binding);
+    let a = token.as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
+    {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            );",
+        )?;
+        let applied: Option<i64> = tx
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE version = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if applied.is_none() {
+            tx.execute_batch(MIGRATION_0001)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, '0001_init', ?1)",
+                params![format_utc(Utc::now())],
+            )?;
+        }
+        tx.commit()?;
+    }
+
+    let applied_v2: Option<i64> = conn
+        .query_row(
+            "SELECT version FROM schema_migrations WHERE version = 2",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if applied_v2.is_none() {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let res = (|| -> Result<(), StoreError> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(MIGRATION_0002)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (2, '0002_m2_dag', ?1)",
+                params![format_utc(Utc::now())],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        res?;
+    }
+
+    let applied_v3: Option<i64> = conn
+        .query_row(
+            "SELECT version FROM schema_migrations WHERE version = 3",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if applied_v3.is_none() {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(MIGRATION_0003)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (3, '0003_m2_breaker', ?1)",
+            params![format_utc(Utc::now())],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn insert_ledger_entry(conn: &Connection, entry: &NewLedgerEntry) -> Result<u64, StoreError> {
+    let duration_ms = i64::try_from(entry.duration_ms).unwrap_or(i64::MAX);
+    let input_tokens = entry.input_tokens.and_then(|v| i64::try_from(v).ok());
+    let output_tokens = entry.output_tokens.and_then(|v| i64::try_from(v).ok());
+    conn.execute(
+        "INSERT INTO ledger_entries (
+            object_type, object_id, repo_id, occurred_at, channel, stage, outcome,
+            failure_class, duration_ms, input_tokens, output_tokens, cost_usd
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            entry.object_type,
+            entry.object_id,
+            entry.repo_id,
+            format_utc(entry.occurred_at),
+            entry.channel,
+            entry.stage,
+            entry.outcome,
+            entry.failure_class.map(FailureClass::as_str),
+            duration_ms,
+            input_tokens,
+            output_tokens,
+            entry.cost_usd
+        ],
+    )?;
+    Ok(u64::try_from(conn.last_insert_rowid()).unwrap_or(0))
+}
+
+fn hash_request_payload(
+    tool: &str,
+    brief: &TaskBrief,
+    base_oid: &str,
+) -> Result<String, StoreError> {
+    let canonical_brief = serde_json::to_vec(brief)?;
+    let mut hasher = Sha256::new();
+    for part in [tool.as_bytes(), &canonical_brief, base_oid.as_bytes()] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn format_utc(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn parse_utc(raw: &str, field: &'static str) -> Result<DateTime<Utc>, StoreError> {
+    DateTime::<chrono::FixedOffset>::from_str(raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|err| StoreError::CorruptData {
+            field,
+            detail: err.to_string(),
+        })
+}
+
+fn parse_execution_state(raw: &str) -> Result<ExecutionState, StoreError> {
+    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|err| {
+        StoreError::CorruptData {
+            field: "tasks.execution_state",
+            detail: err.to_string(),
+        }
+    })
+}
+
+fn parse_finalize_state(raw: &str) -> Result<FinalizeState, StoreError> {
+    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|err| {
+        StoreError::CorruptData {
+            field: "tasks.finalize_state",
+            detail: err.to_string(),
+        }
+    })
+}
+
+fn parse_cleanup_state(raw: &str) -> Result<CleanupState, StoreError> {
+    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|err| {
+        StoreError::CorruptData {
+            field: "tasks.cleanup_state",
+            detail: err.to_string(),
+        }
+    })
+}
+
+fn parse_worker(raw: &str) -> Result<Worker, StoreError> {
+    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|err| {
+        StoreError::CorruptData {
+            field: "worker",
+            detail: err.to_string(),
+        }
+    })
+}
+
+fn parse_failure_class(raw: &str) -> Result<FailureClass, StoreError> {
+    serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|err| {
+        StoreError::CorruptData {
+            field: "failure_class",
+            detail: err.to_string(),
+        }
+    })
+}
+
+pub fn nearest_rank_percentile(sorted: &[u64], pct: usize) -> Option<u64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    if pct == 0 {
+        return Some(sorted[0]);
+    }
+    let rank = (sorted.len().saturating_mul(pct)).div_ceil(100).max(1);
+    let idx = rank.saturating_sub(1).min(sorted.len() - 1);
+    Some(sorted[idx])
+}
+
+fn percentile(sorted: &[u64], pct: usize) -> Option<u64> {
+    nearest_rank_percentile(sorted, pct)
+}
+
+#[cfg(test)]
+mod tests;

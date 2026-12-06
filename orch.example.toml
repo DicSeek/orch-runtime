@@ -1,0 +1,56 @@
+schema_version = 1
+
+[runtime]
+db_path = 'state\orch.sqlite3'
+worktree_root = 'state\worktrees'
+artifact_root = 'state\artifacts'
+attempt_timeout_s = 600
+task_deadline_s = 1500
+graph_deadline_s = 4500
+validator_timeout_s = 180
+finalize_timeout_s = 300
+wait_interval_ms = 500
+quality_repair_limit = 2
+second_review = "key_only"
+interaction_policy = "no_prompt"
+sol_max_parallel = 5
+path_conflict_policy = "serialize"
+
+[workers.hydrogen]
+# Optional: path to local gemlatch.exe when using the Hydrogen web worker.
+gemlatch_bin = 'C:\path\to\gemlatch.exe'
+gateway_endpoint_env = "ORCH_GEMLATCH_LOCAL_ENDPOINT"
+disable_gemlatch_acceptance_retry = true
+max_parallel = 1
+
+[workers.sol]
+# Optional: if omitted, Windows auto-detects %APPDATA%\npm\codex.cmd or PATH.
+codex_bin = 'C:\Users\<you>\AppData\Roaming\npm\codex.cmd'
+provider = "openai"
+model = "gpt-5-codex"
+allowed_providers = ["openai"]
+allowed_models = ["gpt-5-codex"]
+# To use a custom proxy provider/model, update both the active fields and allowlists:
+# provider = "agentrouter"
+# model = "agentrouter/gpt-6.2-sol"
+# allowed_providers = ["magpie", "agentrouter"]
+# allowed_models = ["agentrouter/gpt-6.2-sol"]
+reasoning_effort = "xhigh"
+credential_env = "ORCH_SOL_CREDENTIAL"
+
+[breaker]
+payment_cooldown_s = 600
+rate_limit_default_s = 60
+transient_failures_to_open = 3
+transient_cooldown_s = 120
+
+[repos.orch-pilot]
+root = 'D:\repos\orch-pilot'
+target_ref = "refs/heads/orch/integration"
+forbidden_paths = [".git/**", "local-config/**"]
+# 设置后仅注入获准使用此缓存的 Rust 构建和验收子进程。
+# cargo_target_dir = 'D:\orch-cache\orch-pilot\rust-1.100'
+
+[repos.orch-pilot.checks]
+rust_status_test = ["cargo", "test", "--locked", "--test", "status_sort"]
+rust_fmt = ["cargo", "fmt", "--all", "--", "--check"]

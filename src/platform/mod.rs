@@ -1,0 +1,817 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum PlatformError {
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("win32 error in {op}: {source}")]
+    Win32 {
+        op: &'static str,
+        #[source]
+        source: io::Error,
+    },
+    #[error("another orch serve instance is already running for {db_path}")]
+    AlreadyRunning { db_path: String },
+    #[error("invalid command argument or path: {0}")]
+    InvalidArgument(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct CommandSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: BTreeMap<String, String>,
+    pub stdin_bytes: Option<Vec<u8>>,
+    pub max_output_bytes: usize,
+    pub(crate) batch_invocation: Option<(PathBuf, Vec<String>)>,
+}
+
+impl CommandSpec {
+    pub fn new(program: impl Into<PathBuf>, args: Vec<String>, cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            program: program.into(),
+            args,
+            cwd: cwd.into(),
+            env: BTreeMap::new(),
+            stdin_bytes: None,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            batch_invocation: None,
+        }
+    }
+
+    pub fn new_cmd_batch(
+        batch_program: impl Into<PathBuf>,
+        args: Vec<String>,
+        cwd: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            program: PathBuf::from("cmd.exe"),
+            args: args.clone(),
+            cwd: cwd.into(),
+            env: BTreeMap::new(),
+            stdin_bytes: None,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            batch_invocation: Some((batch_program.into(), args)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandOutput {
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub timed_out: bool,
+    pub canceled: bool,
+}
+
+impl CommandOutput {
+    pub fn success(&self) -> bool {
+        !self.timed_out && !self.canceled && self.exit_code == Some(0)
+    }
+}
+
+#[cfg(windows)]
+mod win32 {
+    use super::*;
+    use std::{
+        ffi::OsStr,
+        mem::{size_of, zeroed},
+        os::windows::{
+            ffi::OsStrExt,
+            io::{FromRawHandle, OwnedHandle, RawHandle},
+        },
+        ptr,
+        time::Instant,
+    };
+    use windows_sys::Win32::{
+        Foundation::{
+            CloseHandle, GetLastError, SetHandleInformation, ERROR_ALREADY_EXISTS, FALSE, HANDLE,
+            HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, TRUE,
+        },
+        Security::SECURITY_ATTRIBUTES,
+        Storage::FileSystem::{
+            GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+        },
+        System::{
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+                JobObjectExtendedLimitInformation, QueryInformationJobObject,
+                SetInformationJobObject, TerminateJobObject,
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            },
+            Threading::{
+                CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
+                InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
+                UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+                CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+                PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES,
+                STARTUPINFOEXW,
+            },
+        },
+    };
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreatePipe(
+            hReadPipe: *mut HANDLE,
+            hWritePipe: *mut HANDLE,
+            lpPipeAttributes: *const SECURITY_ATTRIBUTES,
+            nSize: u32,
+        ) -> i32;
+    }
+
+    pub struct SingleInstanceGuard {
+        handle: HANDLE,
+    }
+
+    // Win32 mutex created with bInitialOwner = FALSE can be closed from any thread.
+    unsafe impl Send for SingleInstanceGuard {}
+    unsafe impl Sync for SingleInstanceGuard {}
+
+    impl SingleInstanceGuard {
+        pub fn acquire(db_path: &Path) -> Result<Self, PlatformError> {
+            let abs = std::path::absolute(db_path)?;
+            let normalized = abs
+                .components()
+                .collect::<PathBuf>()
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_lowercase();
+            let digest = hex::encode(Sha256::digest(normalized.as_bytes()));
+            let mutex_name = format!("Local\\OrchRuntime_{digest}");
+            let name_w = to_wide_null(OsStr::new(&mutex_name));
+
+            let handle = unsafe { CreateMutexW(ptr::null(), FALSE, name_w.as_ptr()) };
+            if handle.is_null() {
+                return Err(PlatformError::Win32 {
+                    op: "CreateMutexW",
+                    source: io::Error::last_os_error(),
+                });
+            }
+            let last_err = unsafe { GetLastError() };
+            if last_err == ERROR_ALREADY_EXISTS {
+                unsafe { CloseHandle(handle) };
+                return Err(PlatformError::AlreadyRunning {
+                    db_path: abs.display().to_string(),
+                });
+            }
+            Ok(Self { handle })
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+                self.handle = ptr::null_mut();
+            }
+        }
+    }
+
+    struct JobGuard {
+        handle: HANDLE,
+    }
+
+    unsafe impl Send for JobGuard {}
+    unsafe impl Sync for JobGuard {}
+
+    impl JobGuard {
+        fn create() -> Result<Self, PlatformError> {
+            let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            if handle.is_null() {
+                return Err(PlatformError::Win32 {
+                    op: "CreateJobObjectW",
+                    source: io::Error::last_os_error(),
+                });
+            }
+
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+            // Enforce KILL_ON_JOB_CLOSE and never allow breakaway.
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                unsafe { CloseHandle(handle) };
+                return Err(PlatformError::Win32 {
+                    op: "SetInformationJobObject",
+                    source: err,
+                });
+            }
+
+            Ok(Self { handle })
+        }
+
+        fn assign(&self, process: HANDLE) -> Result<(), PlatformError> {
+            let ok = unsafe { AssignProcessToJobObject(self.handle, process) };
+            if ok == 0 {
+                return Err(PlatformError::Win32 {
+                    op: "AssignProcessToJobObject",
+                    source: io::Error::last_os_error(),
+                });
+            }
+            Ok(())
+        }
+
+        fn terminate_and_wait(&mut self) {
+            if self.handle.is_null() {
+                return;
+            }
+            unsafe {
+                let _ = TerminateJobObject(self.handle, 1);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let mut acct: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        self.handle,
+                        JobObjectBasicAccountingInformation,
+                        (&raw mut acct).cast(),
+                        size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                        ptr::null_mut(),
+                    )
+                };
+                if ok == 0 || acct.ActiveProcesses == 0 || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            self.terminate_and_wait();
+        }
+    }
+
+    struct ProcThreadAttrList {
+        buf: Vec<u8>,
+        initialized: bool,
+    }
+
+    impl ProcThreadAttrList {
+        fn with_handle_list(handles: &mut [HANDLE]) -> Result<Self, PlatformError> {
+            let mut size: usize = 0;
+            unsafe {
+                InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &raw mut size);
+            }
+            if size == 0 {
+                return Err(PlatformError::Win32 {
+                    op: "InitializeProcThreadAttributeList(size)",
+                    source: io::Error::last_os_error(),
+                });
+            }
+            let mut buf = vec![0u8; size];
+            let lp_attr = buf.as_mut_ptr().cast();
+            let ok = unsafe { InitializeProcThreadAttributeList(lp_attr, 1, 0, &raw mut size) };
+            if ok == 0 {
+                return Err(PlatformError::Win32 {
+                    op: "InitializeProcThreadAttributeList",
+                    source: io::Error::last_os_error(),
+                });
+            }
+            let list = Self {
+                buf,
+                initialized: true,
+            };
+            let ok = unsafe {
+                UpdateProcThreadAttribute(
+                    list.as_ptr(),
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    handles.as_mut_ptr().cast(),
+                    std::mem::size_of_val(handles),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(PlatformError::Win32 {
+                    op: "UpdateProcThreadAttribute",
+                    source: io::Error::last_os_error(),
+                });
+            }
+            Ok(list)
+        }
+
+        fn as_ptr(&self) -> windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST {
+            self.buf.as_ptr().cast_mut().cast()
+        }
+    }
+
+    impl Drop for ProcThreadAttrList {
+        fn drop(&mut self) {
+            if self.initialized {
+                unsafe {
+                    DeleteProcThreadAttributeList(self.as_ptr());
+                }
+            }
+        }
+    }
+
+    struct SendRawHandle(HANDLE);
+    unsafe impl Send for SendRawHandle {}
+
+    struct SpawnedProcess {
+        proc_handle: OwnedHandle,
+        stdin_thread: std::thread::JoinHandle<()>,
+        stdout_thread: std::thread::JoinHandle<(Vec<u8>, bool)>,
+        stderr_thread: std::thread::JoinHandle<(Vec<u8>, bool)>,
+    }
+
+    fn spawn_in_job(spec: &CommandSpec, job: &JobGuard) -> Result<SpawnedProcess, PlatformError> {
+        let program_str = spec.program.to_string_lossy();
+        if program_str.trim().is_empty() || program_str.contains('\0') {
+            return Err(PlatformError::InvalidArgument(
+                "empty or NUL program".to_owned(),
+            ));
+        }
+        for arg in &spec.args {
+            if arg.contains('\0') {
+                return Err(PlatformError::InvalidArgument(
+                    "argument contains NUL".to_owned(),
+                ));
+            }
+        }
+
+        let (stdin_read, stdin_write) = create_inheritable_pipe(true)?;
+        let (stdout_read, stdout_write) = create_inheritable_pipe(false)?;
+        let (stderr_read, stderr_write) = create_inheritable_pipe(false)?;
+
+        let mut inherit_handles = [
+            stdin_read.as_raw(),
+            stdout_write.as_raw(),
+            stderr_write.as_raw(),
+        ];
+        let attr_list = ProcThreadAttrList::with_handle_list(&mut inherit_handles)?;
+
+        let mut cmd_line = Vec::new();
+        if let Some((batch_prog, batch_args)) = &spec.batch_invocation {
+            let batch_str = batch_prog.to_string_lossy();
+            let line = build_cmd_batch_command_line(&batch_str, batch_args)?;
+            cmd_line.extend(line.encode_utf16());
+        } else {
+            append_quoted_arg(&mut cmd_line, &program_str);
+            for arg in &spec.args {
+                cmd_line.push(b' ' as u16);
+                append_quoted_arg(&mut cmd_line, arg);
+            }
+        }
+        cmd_line.push(0);
+
+        let env_block = build_env_block(&spec.env);
+        let cwd_w = to_wide_null(spec.cwd.as_os_str());
+
+        let mut si: STARTUPINFOEXW = unsafe { zeroed() };
+        si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = stdin_read.as_raw();
+        si.StartupInfo.hStdOutput = stdout_write.as_raw();
+        si.StartupInfo.hStdError = stderr_write.as_raw();
+        si.lpAttributeList = attr_list.as_ptr();
+
+        let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
+        let mut flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT;
+        let env_ptr = match &env_block {
+            Some(block) => {
+                flags |= CREATE_UNICODE_ENVIRONMENT;
+                block.as_ptr().cast()
+            }
+            None => ptr::null(),
+        };
+
+        let created = unsafe {
+            CreateProcessW(
+                ptr::null(),
+                cmd_line.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                TRUE,
+                flags,
+                env_ptr,
+                cwd_w.as_ptr(),
+                (&raw const si).cast(),
+                &raw mut pi,
+            )
+        };
+
+        drop(stdin_read);
+        drop(stdout_write);
+        drop(stderr_write);
+
+        if created == 0 {
+            return Err(PlatformError::Win32 {
+                op: "CreateProcessW",
+                source: io::Error::last_os_error(),
+            });
+        }
+
+        let proc_handle = unsafe { OwnedHandle::from_raw_handle(pi.hProcess as RawHandle) };
+        let thread_handle = unsafe { OwnedHandle::from_raw_handle(pi.hThread as RawHandle) };
+
+        if let Err(err) = job.assign(proc_handle.as_raw()) {
+            unsafe {
+                TerminateProcess(proc_handle.as_raw(), 1);
+                WaitForSingleObject(proc_handle.as_raw(), 5_000);
+            }
+            drop(thread_handle);
+            drop(proc_handle);
+            return Err(err);
+        }
+
+        let resume_res = unsafe { ResumeThread(thread_handle.as_raw()) };
+        drop(thread_handle);
+        if resume_res == u32::MAX {
+            let err = io::Error::last_os_error();
+            unsafe {
+                TerminateProcess(proc_handle.as_raw(), 1);
+                WaitForSingleObject(proc_handle.as_raw(), 5_000);
+            }
+            return Err(PlatformError::Win32 {
+                op: "ResumeThread",
+                source: err,
+            });
+        }
+
+        let stdin_bytes = spec.stdin_bytes.clone();
+        let stdin_thread = std::thread::spawn(move || {
+            let mut file = fs::File::from(stdin_write.0);
+            if let Some(bytes) = stdin_bytes {
+                let _ = file.write_all(&bytes);
+                let _ = file.flush();
+            }
+        });
+
+        let max_out = spec.max_output_bytes;
+        let stdout_thread =
+            std::thread::spawn(move || read_bounded(fs::File::from(stdout_read.0), max_out));
+        let stderr_thread =
+            std::thread::spawn(move || read_bounded(fs::File::from(stderr_read.0), max_out));
+
+        Ok(SpawnedProcess {
+            proc_handle,
+            stdin_thread,
+            stdout_thread,
+            stderr_thread,
+        })
+    }
+
+    pub async fn run_command_in_job(
+        spec: CommandSpec,
+        timeout: Duration,
+        cancel_token: CancellationToken,
+    ) -> Result<CommandOutput, PlatformError> {
+        let mut job = JobGuard::create()?;
+        let spawned = spawn_in_job(&spec, &job)?;
+
+        let wait_raw = SendRawHandle(spawned.proc_handle.as_raw());
+        let (wait_tx, mut wait_rx) = tokio::sync::oneshot::channel::<()>();
+        let wait_join = tokio::task::spawn_blocking(move || {
+            let raw = wait_raw;
+            unsafe {
+                WaitForSingleObject(raw.0, INFINITE);
+            }
+            let _ = wait_tx.send(());
+        });
+
+        let mut timed_out = false;
+        let mut canceled = false;
+
+        tokio::select! {
+            _ = &mut wait_rx => {}
+            _ = tokio::time::sleep(timeout) => {
+                timed_out = true;
+            }
+            _ = cancel_token.cancelled() => {
+                canceled = true;
+            }
+        }
+
+        // Always close/terminate the Job Object so no lingering grandchild processes survive.
+        job.terminate_and_wait();
+        let _ = wait_join.await;
+
+        let exit_code = if timed_out || canceled {
+            None
+        } else {
+            let mut code: u32 = 0;
+            let ok = unsafe { GetExitCodeProcess(spawned.proc_handle.as_raw(), &raw mut code) };
+            if ok != 0 {
+                Some(code as i32)
+            } else {
+                None
+            }
+        };
+
+        let _ = spawned.stdin_thread.join();
+        let (stdout, stdout_truncated) = spawned.stdout_thread.join().unwrap_or_default();
+        let (stderr, stderr_truncated) = spawned.stderr_thread.join().unwrap_or_default();
+
+        Ok(CommandOutput {
+            exit_code,
+            stdout,
+            stderr,
+            stdout_truncated,
+            stderr_truncated,
+            timed_out,
+            canceled,
+        })
+    }
+
+    pub fn has_out_of_tree_reparse_point(
+        root: &Path,
+        rel_path: &str,
+    ) -> Result<bool, PlatformError> {
+        let canon_root = fs::canonicalize(root)?;
+        let canon_root_norm = canon_root.to_string_lossy().to_lowercase();
+
+        let mut current = root.to_path_buf();
+        for comp in rel_path.split(['/', '\\']) {
+            if comp.is_empty() || comp == "." {
+                continue;
+            }
+            if comp == ".." {
+                return Ok(true);
+            }
+            current.push(comp);
+            let wide = to_wide_null(current.as_os_str());
+            let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+            if attrs == INVALID_FILE_ATTRIBUTES {
+                break;
+            }
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                match fs::canonicalize(&current) {
+                    Ok(target) => {
+                        let target_norm = target.to_string_lossy().to_lowercase();
+                        if !is_path_within(&target_norm, &canon_root_norm) {
+                            return Ok(true);
+                        }
+                    }
+                    Err(_) => return Ok(true),
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn is_path_within(target_lower: &str, root_lower: &str) -> bool {
+        if target_lower == root_lower {
+            return true;
+        }
+        let prefix = if root_lower.ends_with('\\') || root_lower.ends_with('/') {
+            root_lower.to_owned()
+        } else {
+            format!("{root_lower}\\")
+        };
+        target_lower.starts_with(&prefix)
+    }
+
+    struct PipeEnd(OwnedHandle);
+
+    impl PipeEnd {
+        fn as_raw(&self) -> HANDLE {
+            std::os::windows::io::AsRawHandle::as_raw_handle(&self.0) as HANDLE
+        }
+    }
+
+    trait RawHandleExt {
+        fn as_raw(&self) -> HANDLE;
+    }
+
+    impl RawHandleExt for OwnedHandle {
+        fn as_raw(&self) -> HANDLE {
+            std::os::windows::io::AsRawHandle::as_raw_handle(self) as HANDLE
+        }
+    }
+
+    fn create_inheritable_pipe(child_reads: bool) -> Result<(PipeEnd, PipeEnd), PlatformError> {
+        let mut read_h: HANDLE = ptr::null_mut();
+        let mut write_h: HANDLE = ptr::null_mut();
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: ptr::null_mut(),
+            bInheritHandle: TRUE,
+        };
+        let ok = unsafe { CreatePipe(&raw mut read_h, &raw mut write_h, &raw const sa, 0) };
+        if ok == 0 || read_h == INVALID_HANDLE_VALUE || write_h == INVALID_HANDLE_VALUE {
+            return Err(PlatformError::Win32 {
+                op: "CreatePipe",
+                source: io::Error::last_os_error(),
+            });
+        }
+        let read_owned = unsafe { OwnedHandle::from_raw_handle(read_h as RawHandle) };
+        let write_owned = unsafe { OwnedHandle::from_raw_handle(write_h as RawHandle) };
+
+        // Clear inherit flag on the parent-side handle so it is not inherited by the child.
+        let parent_handle = if child_reads {
+            write_owned.as_raw()
+        } else {
+            read_owned.as_raw()
+        };
+        let ok = unsafe { SetHandleInformation(parent_handle, HANDLE_FLAG_INHERIT, 0) };
+        if ok == 0 {
+            return Err(PlatformError::Win32 {
+                op: "SetHandleInformation",
+                source: io::Error::last_os_error(),
+            });
+        }
+        Ok((PipeEnd(read_owned), PipeEnd(write_owned)))
+    }
+
+    fn read_bounded(mut file: fs::File, max_bytes: usize) -> (Vec<u8>, bool) {
+        let mut out = Vec::new();
+        let mut truncated = false;
+        let mut buf = [0u8; 8192];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len() < max_bytes {
+                        let take = (max_bytes - out.len()).min(n);
+                        out.extend_from_slice(&buf[..take]);
+                        if take < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        (out, truncated)
+    }
+
+    fn to_wide_null(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn build_cmd_batch_command_line(
+        batch_program: &str,
+        args: &[String],
+    ) -> Result<String, PlatformError> {
+        if batch_program.trim().is_empty() || batch_program.contains(['\r', '\n', '\0', '"']) {
+            return Err(PlatformError::InvalidArgument(
+                "invalid batch program path".to_owned(),
+            ));
+        }
+        let mut inner = format!("\"{batch_program}\"");
+        for arg in args {
+            if arg.contains(['\r', '\n', '\0']) {
+                return Err(PlatformError::InvalidArgument(
+                    "batch argument contains CR, LF, or NUL".to_owned(),
+                ));
+            }
+            inner.push(' ');
+            append_cmd_batch_arg(&mut inner, arg);
+        }
+        Ok(format!("cmd.exe /d /v:off /s /c \"{inner}\""))
+    }
+
+    fn append_cmd_batch_arg(out: &mut String, arg: &str) {
+        if arg.is_empty() {
+            out.push_str("\"\"");
+            return;
+        }
+        let needs_quoting = arg.chars().any(|c| {
+            matches!(
+                c,
+                ' ' | '\t' | '^' | '&' | '|' | '<' | '>' | '(' | ')' | '%' | '!' | '"'
+            )
+        });
+        if !needs_quoting {
+            out.push_str(arg);
+            return;
+        }
+        out.push('"');
+        for ch in arg.chars() {
+            match ch {
+                '"' => out.push_str("\"^\"\""),
+                '%' => out.push_str("\"^%\""),
+                _ => out.push(ch),
+            }
+        }
+        out.push('"');
+    }
+
+    fn append_quoted_arg(cmd: &mut Vec<u16>, arg: &str) {
+        let needs_quotes = arg.is_empty() || arg.chars().any(|c| c == ' ' || c == '\t' || c == '"');
+        if !needs_quotes {
+            cmd.extend(arg.encode_utf16());
+            return;
+        }
+        cmd.push(b'"' as u16);
+        let mut backslashes = 0usize;
+        for c in arg.encode_utf16() {
+            if c == b'\\' as u16 {
+                backslashes += 1;
+            } else if c == b'"' as u16 {
+                for _ in 0..(backslashes * 2 + 1) {
+                    cmd.push(b'\\' as u16);
+                }
+                backslashes = 0;
+                cmd.push(b'"' as u16);
+            } else {
+                for _ in 0..backslashes {
+                    cmd.push(b'\\' as u16);
+                }
+                backslashes = 0;
+                cmd.push(c);
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            cmd.push(b'\\' as u16);
+        }
+        cmd.push(b'"' as u16);
+    }
+
+    fn build_env_block(overrides: &BTreeMap<String, String>) -> Option<Vec<u16>> {
+        if overrides.is_empty() {
+            return None;
+        }
+        let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for (k, v) in std::env::vars() {
+            merged.insert(k.to_ascii_uppercase(), (k, v));
+        }
+        for (k, v) in overrides {
+            merged.insert(k.to_ascii_uppercase(), (k.clone(), v.clone()));
+        }
+        let mut block = Vec::new();
+        for (k, v) in merged.into_values() {
+            block.extend(k.encode_utf16());
+            block.push(b'=' as u16);
+            block.extend(v.encode_utf16());
+            block.push(0);
+        }
+        block.push(0);
+        Some(block)
+    }
+}
+
+#[cfg(not(windows))]
+mod non_win {
+    use super::*;
+
+    pub struct SingleInstanceGuard;
+
+    impl SingleInstanceGuard {
+        pub fn acquire(_db_path: &Path) -> Result<Self, PlatformError> {
+            Ok(Self)
+        }
+    }
+
+    pub async fn run_command_in_job(
+        _spec: CommandSpec,
+        _timeout: Duration,
+        _cancel_token: CancellationToken,
+    ) -> Result<CommandOutput, PlatformError> {
+        Err(PlatformError::InvalidArgument(
+            "run_command_in_job is only implemented on Windows".to_owned(),
+        ))
+    }
+
+    pub fn has_out_of_tree_reparse_point(
+        _root: &Path,
+        _rel_path: &str,
+    ) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
+}
+
+#[cfg(windows)]
+pub use win32::{has_out_of_tree_reparse_point, run_command_in_job, SingleInstanceGuard};
+
+#[cfg(not(windows))]
+pub use non_win::{has_out_of_tree_reparse_point, run_command_in_job, SingleInstanceGuard};

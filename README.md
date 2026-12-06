@@ -1,0 +1,206 @@
+# OrchRuntime
+
+> 面向 **Antigravity** 及任意 **MCP（Model Context Protocol）** 客户端的 **Rust 单二进制多 Agent 本地确定性编排运行时**。  
+> 以 `orch.exe` + **SQLite (WAL)** + **git worktree** + **Win32 Job Object** 承担派单、DAG 调度、隔离执行、自动质量修复、异构二审、熔断降级与原子合并，让主大脑专注规划与拍板。
+
+[![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6.svg)](#环境要求)
+
+---
+
+## 为什么要做 OrchRuntime？
+
+在长周期 Coding 编排中，直接让宿主模型通过普通 MCP 工具同步调用编码 Agent 会遇到四个工程痛点：
+
+1. **绕开 MCP 长阻塞超时墙**：多数 MCP 宿主对单次工具调用存在硬超时（例如 180 秒 `context deadline exceeded`）。OrchRuntime 的 `dispatch` / `dispatch_graph` 在 SQLite 事务提交后**秒级非阻塞返回任务 ID**，真正执行由后台调度器与子进程托管推进。
+2. **0 Token 后台唤醒**：宿主拿到 ID 后，通过后台命令启动只读的 `orch wait <id>`（默认每 500ms 短事务轮询 SQLite）。等待期间主模型**零轮询、零 Token 消耗**，任务到达终态后进程退出并输出紧凑 JSON，由宿主的原生命令退出事件唤醒主大脑。
+3. **规则代码化，不靠提示词自觉**：路径权限（`allowed_globs` / `forbidden_paths`）、测试与 `rustfmt` 机验、最多 2 次原会话质量打回、3+ 文件或净改动 >150 行或命中敏感路径的异构二审，全部由 Rust 状态机强制执行。
+4. **隔离写码，不脏主工作区**：每个写任务都在独立 `git worktree` 与 `orch/<task_id>` 分支执行；合并通过 detached 集成 worktree 复验后，以 `git update-ref <ref> <new_oid> <old_oid>` CAS 原子前移未检出集成分支。
+
+---
+
+## 核心特性
+
+- **MCP 8 工具 + CLI 零轮询唤醒**：`orch serve --stdio` 提供 8 个标准 MCP 工具；`orch wait` / `orch status` 只读查询本地 SQLite WAL，支持稳定退出码。
+- **DAG 拓扑调度与分支继承**：支持 `dispatch_graph` 依赖编排、`base_from` 代码分支继承、`review_of` 显式异构审阅节点，以及异常分支自动 `skipped` 传播。
+- **产物 SHA-256 校验与读租约**：上游产出通过 `{{node_id.report_path}}` / `{{node_id.diff_path}}` 占位符注入下游只读路径，发布前校验 SHA-256 与字节长度，并维护读租约引用计数，防止过早清理 worktree。
+- **Sol 最多 5 并发 + Glob 路径互斥**：按仓库将 `allowed_globs` 投影为路径前缀做静态互斥检查，支持 `serialize`（排队串行）与 `reject`（冲突拒单）策略。
+- **自动质量打回与异构二审**：机验失败自动附带失败证据沿用原 `session_id` 修复（上限 2 次）；通过机验后依据 `key_only | always | off` 策略触发异构二审（Sol 写 → Hydrogen 审，Hydrogen 写 → Sol 审）。
+- **SQLite 持久化熔断器与单半开探测**：按 `(channel, provider, model)` 持久化 `closed -> open -> half_open -> closed` 状态（402 断供冷却、429 `Retry-After` 限流冷却、连续 3 次瞬态故障冷却），半开期仅放行单次探测。
+- **Win32 Job Object 进程树强回收**：每次子进程尝试绑定独立 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），确保取消、超时或服务退出时子孙进程树与文件句柄完整回收，安全释放 worktree。
+- **UTC 账本与幂等恢复**：所有变更型 MCP 工具强制 `request_id` 幂等；`ledger_report` 按 UTC 时间范围聚合耗时、失败分类、降级率与 Token/费用统计；启动时自动对未完成尝试与 Git 引用做对账恢复。
+
+---
+
+## 架构总览
+
+```text
++----------------------- MCP Client (e.g. Antigravity) -----------------------+
+|  Brain -> MCP: dispatch / dispatch_graph / task_collect / task_finalize     |
+|        -> background shell: orch wait <t_id|g_id> --config orch.toml        |
+|  Brain <- native command-exit event (0 tokens consumed while waiting)       |
++-----------|-----------------------------------------------------^-----------+
+            | stdio (JSON-RPC 2.0)                                | exit code + compact JSON
+            v                                                     |
++---------------------------------- orch.exe ---------------------+-----------+
+|  serve -> Scheduler -> Router                                               |
+|             |            |--> Sol (Codex CLI in isolated git worktree, <=5) |
+|             |            \--> Hydrogen (GemLatch gateway/CLI, max_parallel=1)|
+|             +--> Acceptance (diff scope, checks, SHA-256, 2nd review)       |
+|             +--> Win32 Job Object (KILL_ON_JOB_CLOSE)                       |
+|             +--> Git Finalize (detached integration + update-ref CAS)       |
+|             +--> SQLite WAL + Artifact Store                                |
+|                                    ^                                        |
+|  wait / status --------------------+ (read-only short transactions)         |
++-----------------------------------------------------------------------------+
+```
+
+---
+
+## 快速上手
+
+### 环境要求
+
+- **操作系统**：Windows 10 / 11（利用 Win32 Job Object 强回收子进程树）
+- **工具链**：Rust（`edition = 2021`）、Git（支持 `git worktree` 与 `git update-ref`）
+- **Worker（按需）**：
+  - **Sol**：[Codex CLI](https://github.com/openai/codex)（`codex exec --json`）
+  - **Hydrogen（可选）**：GemLatch 本地可执行文件或本地回环网关
+
+### 1. 编译发布版二进制
+
+```powershell
+cargo build --release
+```
+
+编译产物位于 `target\release\orch.exe`。
+
+### 2. 准备配置文件
+
+复制示例配置为本地配置（`orch.toml` 已加入 `.gitignore`，不会被误提交）：
+
+```powershell
+Copy-Item orch.example.toml orch.toml
+```
+
+编辑 `orch.toml` 中的关键字段：
+- `[workers.sol]`：配置 `provider`、`model`、`allowed_providers`、`allowed_models` 与 `credential_env`（环境变量名）。省略 `codex_bin` 时，Windows 会自动探测 `%APPDATA%\npm\codex.cmd` 与 `PATH`。
+- `[workers.hydrogen]`：配置 `gateway_endpoint_env`（环境变量名）与可选 `gemlatch_bin`。
+- `[repos.<repo_id>]`：设置目标仓库 `root`、未检出集成分支 `target_ref`（如 `refs/heads/orch/integration`）、`forbidden_paths` 与验收命令 `[repos.<repo_id>.checks]`。
+
+### 3. 准备未检出目标集成分支
+
+`task_finalize` 的 `merge` 动作只允许更新**未在任何 worktree 检出**的本地分支引用。请在目标仓库中提前创建该分支：
+
+```powershell
+git -C C:\path\to\your-repo branch orch/integration HEAD
+```
+
+### 4. 接入 MCP 客户端
+
+在 Antigravity 或任意支持 stdio MCP 的客户端配置中添加：
+
+```json
+{
+  "mcpServers": {
+    "orch-runtime": {
+      "command": "C:\\path\\to\\orch-runtime\\target\\release\\orch.exe",
+      "args": [
+        "serve",
+        "--config",
+        "C:\\path\\to\\orch-runtime\\orch.toml",
+        "--stdio"
+      ],
+      "env": {
+        "ORCH_SOL_CREDENTIAL": "your-api-key-if-needed"
+      }
+    }
+  }
+}
+```
+
+---
+
+## MCP 8 工具与 CLI 速查表
+
+### MCP 工具（`orch serve --stdio`）
+
+| 工具名 | 必填参数 | 可选参数 | 说明 |
+| --- | --- | --- | --- |
+| `dispatch` | `request_id`, `brief` | - | 校验并幂等入队单个任务简报，秒级返回 `task_id` |
+| `dispatch_graph` | `schema_version`, `repo_id`, `request_id`, `nodes`, `result_node_ids` | `graph_deadline_s` | 原子校验无环 DAG 并入队，支持 `base_from` 与 `review_of` |
+| `task_status` | `id` | `cursor` | 只读查询任务或图的紧凑状态快照与 `event_seq` |
+| `task_collect` | `id` | `node_id` | 终态后收集 `<= 3000` 字节紧凑验收包、产物索引与 `decision_token` |
+| `task_cancel` | `request_id`, `id` | `reason` | 通过 `CancellationToken` 与 CAS 状态转换取消活跃任务/图 |
+| `task_finalize` | `request_id`, `id`, `action`, `decision_token`, `cleanup` | - | 依据 `decision_token` 执行 `merge` / `discard` 及 `retain` / `remove` 清理 |
+| `channel_health` | - | `channel` | 探测 `hydrogen` / `sol` 可用性与熔断器状态 |
+| `ledger_report` | `from_utc`, `to_utc` | `repo_id`, `channel`, `cursor` | 按 UTC 时间范围聚合执行统计、耗时与失败分类账本 |
+
+### `orch wait` / `orch status` 退出码
+
+```powershell
+orch wait <t_id|g_id> --config orch.toml [--timeout <seconds>]
+orch status <t_id|g_id> --config orch.toml [--json]
+```
+
+| 退出码 | 含义 | 适用命令 |
+| --- | --- | --- |
+| `0` | `ready`（已通过机验与审阅，可收集拍板）或状态查询成功 | `wait`, `status` |
+| `10` | `needs_brain`（达到修复上限、二审未过或双通道异常，需主大脑介入） | `wait` |
+| `11` | `failed` / `skipped` | `wait` |
+| `12` | `timed_out`（任务或图总期限耗尽） | `wait` |
+| `13` | `canceled`（已取消） | `wait` |
+| `20` | `wait_timeout`（`--timeout` 本地观察超时，任务仍在后台运行） | `wait` |
+| `21` | `not_found`（任务或图 ID 不存在） | `wait`, `status` |
+| `22` | `runtime_unavailable`（配置无效、数据库不可用或服务未就绪） | `wait`, `status` |
+
+---
+
+## 安全设计
+
+- **可配置模型与线路白名单**：`[workers.sol]` 必须通过 `allowed_providers` 与 `allowed_models` 双重校验（仅允许 `[A-Za-z0-9_.:/-]+`，长度 `1..=128`，且列表非空）。请求级 `TaskBrief` 启用 `#[serde(deny_unknown_fields)]`，严禁在派单时覆盖模型或线路。
+- **路径安全与禁改红线**：所有变更均对照基线做完整 diff 范围审计（已提交、暂存、未暂存、未跟踪及意外忽略文件），统一拒绝路径逃逸、ADS、越界重解析点，且 `.git/**` 与 `repos.forbidden_paths` 强制优先于 `allowed_globs`。
+- **凭证仅传环境变量名**：配置中 `credential_env` 与 `gateway_endpoint_env` 仅接受合法环境变量名，启动时拦截明文密钥或 URL；转录日志与错误摘要在落盘前执行脱敏与字节截断。
+- **非交互零弹窗原则**：写任务默认 `interaction_policy = "no_prompt"`，绝不自动点击外部授权弹窗；Sol 故障时默认降级至 Hydrogen 只读诊断并交回主大脑裁决。
+
+---
+
+## 项目结构与文档
+
+```text
+orch-runtime/
+├── Cargo.toml
+├── orch.example.toml              # 通用配置模板（复制为 orch.toml 使用）
+├── LICENSE                        # GNU GPLv3 (GPL-3.0-only)
+├── docs/
+│   └── architecture-plan-v1.md    # 第一版完整架构设计文档
+├── migrations/                    # SQLite schema 迁移脚本
+├── src/
+│   ├── main.rs / cli.rs           # serve / wait / status 入口
+│   ├── config.rs                  # 严格配置解析与白名单校验
+│   ├── domain/                    # 状态机、简报、回执与路径规则
+│   ├── mcp/                       # MCP stdio JSON-RPC 2.0 服务与 8 工具
+│   ├── scheduler/                 # DAG 调度、路径互斥锁、熔断器与超时管理
+│   ├── executors/                 # Codex CLI (Sol) 与 GemLatch (Hydrogen) 适配
+│   ├── acceptance/                # diff 范围审计、命令验收与异构二审
+│   ├── artifacts/                 # SHA-256 产物发布、占位符解析与读租约
+│   ├── git/                       # worktree 管理、CAS update-ref 合并与对账
+│   ├── platform/                  # Win32 Job Object 与单实例互斥锁
+│   └── store/                     # SQLite WAL 事务、恢复与账本查询
+└── tests/                         # 60+ 集成与端到端测试
+```
+
+- [架构设计文档 v1](docs/architecture-plan-v1.md)
+- [配置模板](orch.example.toml)
+- [GNU GPLv3 许可证（`GPL-3.0-only`）](LICENSE)
+
+---
+
+## 开发与测试
+
+```powershell
+cargo fmt --all -- --check
+cargo test
+cargo clippy --all-targets -- -D warnings
+```

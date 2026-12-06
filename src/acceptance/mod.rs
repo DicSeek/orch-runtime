@@ -1,0 +1,590 @@
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use serde::Deserialize;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    config::Config,
+    domain::{relative_components, DiffSummary, SecondReview},
+    git::{collect_changed_paths, compute_diff_stats, ChangedPath},
+    platform::{has_out_of_tree_reparse_point, run_command_in_job, CommandSpec},
+    scheduler::{AcceptanceOutcome, AcceptanceRunner, BoxFuture},
+    store::{Store, TaskRecord},
+};
+
+const BUILTIN_FORBIDDEN_PATHS: [&str; 2] = [".git", ".git/**"];
+
+pub struct RealAcceptanceRunner {
+    store: Arc<Mutex<Store>>,
+    config: Config,
+    last_paths: Mutex<HashMap<String, Vec<String>>>,
+}
+
+impl RealAcceptanceRunner {
+    pub fn new(store: Arc<Mutex<Store>>, config: Config) -> Self {
+        Self {
+            store,
+            config,
+            last_paths: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn resolve_worktree_path(&self, task_id: &str) -> PathBuf {
+        if let Ok(store) = self.store.lock() {
+            if let Ok(Some(integ)) = store.get_runtime_kv(&format!("integ_worktree:{task_id}")) {
+                return PathBuf::from(integ);
+            }
+            if let Ok(Some(wt)) = store.get_task_worktree(task_id) {
+                return PathBuf::from(wt.root_path);
+            }
+        }
+        self.config.runtime.worktree_root.join(task_id)
+    }
+}
+
+impl AcceptanceRunner for RealAcceptanceRunner {
+    fn run<'a>(
+        &'a self,
+        task: &'a TaskRecord,
+        candidate_oid: Option<&'a str>,
+        timeout: Duration,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, AcceptanceOutcome> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let mut checks_summary = BTreeMap::new();
+
+            let Some(repo_cfg) = self.config.repos.get(&task.repo_id) else {
+                checks_summary.insert("diff_scope".to_owned(), "fail".to_owned());
+                return AcceptanceOutcome {
+                    passed: false,
+                    checks_summary,
+                    failure_feedback: Some(format!("unknown repository: {}", task.repo_id)),
+                    diff_stats: None,
+                };
+            };
+
+            let worktree_path = if task.brief.access == crate::domain::Access::Read {
+                checks_summary.insert("diff_scope".to_owned(), "pass".to_owned());
+                if task.brief.checks.is_empty() {
+                    return AcceptanceOutcome {
+                        passed: true,
+                        checks_summary,
+                        failure_feedback: None,
+                        diff_stats: None,
+                    };
+                }
+                repo_cfg.root.clone()
+            } else {
+                let wt = self.resolve_worktree_path(&task.id);
+                let initial_changes = match collect_changed_paths(&wt, &task.base_oid).await {
+                    Ok(changes) => changes,
+                    Err(err) => {
+                        checks_summary.insert("diff_scope".to_owned(), "fail".to_owned());
+                        return AcceptanceOutcome {
+                            passed: false,
+                            checks_summary,
+                            failure_feedback: Some(format!(
+                                "failed to collect changed paths: {err}"
+                            )),
+                            diff_stats: None,
+                        };
+                    }
+                };
+
+                if let Err(reason) = validate_changed_scope(
+                    &wt,
+                    &initial_changes,
+                    &repo_cfg.forbidden_paths,
+                    &task.brief.forbidden_paths,
+                    &task.brief.allowed_globs,
+                ) {
+                    checks_summary.insert("diff_scope".to_owned(), "fail".to_owned());
+                    return AcceptanceOutcome {
+                        passed: false,
+                        checks_summary,
+                        failure_feedback: Some(reason),
+                        diff_stats: None,
+                    };
+                }
+                checks_summary.insert("diff_scope".to_owned(), "pass".to_owned());
+                wt
+            };
+
+            for check_id in &task.brief.checks {
+                if cancel.is_cancelled() {
+                    checks_summary.insert(check_id.clone(), "canceled".to_owned());
+                    return AcceptanceOutcome {
+                        passed: false,
+                        checks_summary,
+                        failure_feedback: Some("canceled during acceptance".to_owned()),
+                        diff_stats: None,
+                    };
+                }
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    checks_summary.insert(check_id.clone(), "timeout".to_owned());
+                    return AcceptanceOutcome {
+                        passed: false,
+                        checks_summary,
+                        failure_feedback: Some(format!(
+                            "acceptance timeout before check {check_id}"
+                        )),
+                        diff_stats: None,
+                    };
+                }
+
+                let Some(argv) = repo_cfg.checks.get(check_id) else {
+                    checks_summary.insert(check_id.clone(), "fail".to_owned());
+                    return AcceptanceOutcome {
+                        passed: false,
+                        checks_summary,
+                        failure_feedback: Some(format!("unregistered check ID: {check_id}")),
+                        diff_stats: None,
+                    };
+                };
+
+                let Some((program, args)) = argv.split_first() else {
+                    checks_summary.insert(check_id.clone(), "fail".to_owned());
+                    return AcceptanceOutcome {
+                        passed: false,
+                        checks_summary,
+                        failure_feedback: Some(format!("empty argv for check ID: {check_id}")),
+                        diff_stats: None,
+                    };
+                };
+
+                let mut spec = CommandSpec::new(program, args.to_vec(), &worktree_path);
+                if let Some(target_dir) = &repo_cfg.cargo_target_dir {
+                    spec.env.insert(
+                        "CARGO_TARGET_DIR".to_owned(),
+                        target_dir.to_string_lossy().into_owned(),
+                    );
+                }
+
+                match run_command_in_job(spec, remaining, cancel.clone()).await {
+                    Ok(out) if out.success() => {
+                        checks_summary.insert(check_id.clone(), "pass".to_owned());
+                    }
+                    Ok(out) if out.timed_out => {
+                        checks_summary.insert(check_id.clone(), "timeout".to_owned());
+                        return AcceptanceOutcome {
+                            passed: false,
+                            checks_summary,
+                            failure_feedback: Some(format!("check {check_id} timed out")),
+                            diff_stats: None,
+                        };
+                    }
+                    Ok(out) if out.canceled => {
+                        checks_summary.insert(check_id.clone(), "canceled".to_owned());
+                        return AcceptanceOutcome {
+                            passed: false,
+                            checks_summary,
+                            failure_feedback: Some(format!("check {check_id} canceled")),
+                            diff_stats: None,
+                        };
+                    }
+                    Ok(out) => {
+                        checks_summary.insert(check_id.clone(), "fail".to_owned());
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                        let detail = if stderr.is_empty() { stdout } else { stderr };
+                        let snippet: String = detail.chars().take(600).collect();
+                        return AcceptanceOutcome {
+                            passed: false,
+                            checks_summary,
+                            failure_feedback: Some(format!(
+                                "check {check_id} failed (exit {:?}): {snippet}",
+                                out.exit_code
+                            )),
+                            diff_stats: None,
+                        };
+                    }
+                    Err(err) => {
+                        checks_summary.insert(check_id.clone(), "fail".to_owned());
+                        return AcceptanceOutcome {
+                            passed: false,
+                            checks_summary,
+                            failure_feedback: Some(format!(
+                                "failed to run check {check_id}: {err}"
+                            )),
+                            diff_stats: None,
+                        };
+                    }
+                }
+            }
+
+            // Re-verify changed paths after checks so tests cannot write into forbidden areas.
+            let post_changes = match collect_changed_paths(&worktree_path, &task.base_oid).await {
+                Ok(changes) => changes,
+                Err(err) => {
+                    checks_summary.insert("diff_scope".to_owned(), "fail".to_owned());
+                    return AcceptanceOutcome {
+                        passed: false,
+                        checks_summary,
+                        failure_feedback: Some(format!("failed post-check path collection: {err}")),
+                        diff_stats: None,
+                    };
+                }
+            };
+            if let Err(reason) = validate_changed_scope(
+                &worktree_path,
+                &post_changes,
+                &repo_cfg.forbidden_paths,
+                &task.brief.forbidden_paths,
+                &task.brief.allowed_globs,
+            ) {
+                checks_summary.insert("diff_scope".to_owned(), "fail".to_owned());
+                return AcceptanceOutcome {
+                    passed: false,
+                    checks_summary,
+                    failure_feedback: Some(format!("post-check scope violation: {reason}")),
+                    diff_stats: None,
+                };
+            }
+
+            let diff_stats = compute_diff_stats(&worktree_path, &task.base_oid, candidate_oid)
+                .await
+                .ok();
+            let changed_paths: Vec<String> = post_changes
+                .into_iter()
+                .filter(|c| c.kind != crate::git::ChangeKind::Ignored)
+                .map(|c| c.path)
+                .collect();
+            if let Ok(mut map) = self.last_paths.lock() {
+                map.insert(task.id.clone(), changed_paths);
+            }
+
+            AcceptanceOutcome {
+                passed: true,
+                checks_summary,
+                failure_feedback: None,
+                diff_stats,
+            }
+        })
+    }
+
+    fn last_changed_paths(&self, task_id: &str) -> Vec<String> {
+        self.last_paths
+            .lock()
+            .ok()
+            .and_then(|map| map.get(task_id).cloned())
+            .unwrap_or_default()
+    }
+}
+
+pub fn validate_changed_scope(
+    worktree_path: &Path,
+    changes: &[ChangedPath],
+    repo_forbidden: &[String],
+    brief_forbidden: &[String],
+    allowed_globs: &[String],
+) -> Result<(), String> {
+    let mut forbidden_patterns = Vec::new();
+    for pat in BUILTIN_FORBIDDEN_PATHS {
+        forbidden_patterns.push(pat.to_owned());
+    }
+    forbidden_patterns.extend(repo_forbidden.iter().cloned());
+    forbidden_patterns.extend(brief_forbidden.iter().cloned());
+
+    let forbidden_set = build_glob_set(&forbidden_patterns)?;
+    let allowed_set = if allowed_globs.is_empty() {
+        None
+    } else {
+        Some(build_glob_set(allowed_globs)?)
+    };
+
+    for change in changes {
+        let mut endpoints = vec![change.path.as_str()];
+        if let Some(old) = change.old_path.as_deref() {
+            endpoints.push(old);
+        }
+        for raw in endpoints {
+            let norm = normalize_and_check_repo_path(worktree_path, raw)?;
+            if forbidden_set.is_match(&norm) {
+                return Err(format!("changed path touches forbidden scope: {norm}"));
+            }
+            if change.kind != crate::git::ChangeKind::Ignored {
+                if let Some(allowed) = &allowed_set {
+                    if !allowed.is_match(&norm) {
+                        return Err(format!("changed path outside allowed_globs: {norm}"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn normalize_and_check_repo_path(worktree_path: &Path, raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.starts_with(['/', '\\']) || raw.contains(':') {
+        return Err(format!("unsafe path rejected: {raw}"));
+    }
+    let parts = relative_components(raw, false)
+        .map_err(|()| format!("invalid relative path components: {raw}"))?;
+    for part in &parts {
+        if *part == "." || *part == ".." {
+            return Err(format!("path traversal rejected: {raw}"));
+        }
+    }
+    let norm = parts.join("/");
+    match has_out_of_tree_reparse_point(worktree_path, &norm) {
+        Ok(true) => Err(format!("out-of-tree reparse point rejected: {norm}")),
+        Ok(false) => Ok(norm),
+        Err(err) => Err(format!("reparse point check failed for {norm}: {err}")),
+    }
+}
+
+fn build_glob_set(patterns: &[String]) -> Result<GlobSet, String> {
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        let parts =
+            relative_components(pat, true).map_err(|()| format!("invalid glob pattern: {pat}"))?;
+        let glob = GlobBuilder::new(&parts.join("/"))
+            .literal_separator(true)
+            .case_insensitive(true)
+            .build()
+            .map_err(|err| format!("invalid glob {pat}: {err}"))?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map_err(|err| format!("failed to build glob set: {err}"))
+}
+
+pub fn evaluate_second_review_trigger(
+    policy: SecondReview,
+    diff_stats: &DiffSummary,
+    changed_paths: &[String],
+) -> Option<String> {
+    match policy {
+        SecondReview::Off => None,
+        SecondReview::Always => Some("always".to_owned()),
+        SecondReview::KeyOnly => {
+            if diff_stats.files >= 3 {
+                return Some("files_gte_3".to_owned());
+            }
+            if diff_stats.net_lines.abs() > 150 {
+                return Some("net_lines_gt_150".to_owned());
+            }
+            matched_high_risk_path(changed_paths)
+        }
+    }
+}
+
+fn matched_high_risk_path(changed_paths: &[String]) -> Option<String> {
+    const RULES: [(&str, &[&str]); 7] = [
+        ("high_risk_security", &["security"]),
+        ("high_risk_auth", &["auth", "authn", "authz"]),
+        ("high_risk_sandbox", &["sandbox"]),
+        ("high_risk_concurrency", &["concurrency", "locks", "lock"]),
+        (
+            "high_risk_state_machine",
+            &["state_machine", "statemachine"],
+        ),
+        ("high_risk_public_api", &["api", "openapi", "public"]),
+        (
+            "high_risk_persistence",
+            &["db", "storage", "persistence", "migrations", "migration"],
+        ),
+    ];
+
+    for raw in changed_paths {
+        let norm = raw.replace('\\', "/").to_ascii_lowercase();
+        let components: Vec<&str> = norm.split('/').filter(|c| !c.is_empty()).collect();
+        for (idx, comp) in components.iter().enumerate() {
+            let stem = if idx + 1 == components.len() {
+                comp.rsplit_once('.').map_or(*comp, |(s, _)| s)
+            } else {
+                *comp
+            };
+            let tokens: Vec<&str> = stem.split(['_', '-']).filter(|t| !t.is_empty()).collect();
+            for (rule_name, keywords) in RULES {
+                if keywords.iter().any(|kw| stem == *kw || tokens.contains(kw)) {
+                    return Some(rule_name.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedReviewVerdict {
+    pub verdict: String,
+    pub candidate_oid: Option<String>,
+}
+
+pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
+    #[derive(Deserialize)]
+    struct JsonReview {
+        verdict: Option<String>,
+        candidate_oid: Option<String>,
+    }
+
+    fn normalize_verdict(raw: &str) -> Option<String> {
+        let lower = raw.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "pass" | "changes_requested" | "inconclusive" => Some(lower),
+            _ => None,
+        }
+    }
+
+    let trimmed = summary.trim();
+    if let Ok(parsed) = serde_json::from_str::<JsonReview>(trimmed) {
+        if let Some(v) = parsed.verdict.as_deref().and_then(normalize_verdict) {
+            return Some(ParsedReviewVerdict {
+                verdict: v,
+                candidate_oid: parsed.candidate_oid.map(|s| s.trim().to_owned()),
+            });
+        }
+    }
+
+    let mut search_slice = trimmed;
+    while let Some(start) = search_slice.find('{') {
+        let sub = &search_slice[start..];
+        if let Some(end) = sub.rfind('}') {
+            if let Ok(parsed) = serde_json::from_str::<JsonReview>(&sub[..=end]) {
+                if let Some(v) = parsed.verdict.as_deref().and_then(normalize_verdict) {
+                    return Some(ParsedReviewVerdict {
+                        verdict: v,
+                        candidate_oid: parsed.candidate_oid.map(|s| s.trim().to_owned()),
+                    });
+                }
+            }
+        }
+        search_slice = &search_slice[start + 1..];
+    }
+
+    let mut found_verdict: Option<String> = None;
+    let mut found_oid: Option<String> = None;
+    for line in trimmed.lines() {
+        let l = line.trim();
+        let lower = l.to_ascii_lowercase();
+        if let Some(rest) = lower
+            .strip_prefix("verdict:")
+            .or_else(|| lower.strip_prefix("verdict="))
+        {
+            if let Some(v) = normalize_verdict(rest) {
+                found_verdict = Some(v);
+            }
+        } else if let Some(idx) = lower
+            .strip_prefix("candidate_oid:")
+            .or_else(|| lower.strip_prefix("candidate_oid="))
+        {
+            let orig_rest = &l[l.len() - idx.len()..];
+            let oid = orig_rest.trim();
+            if !oid.is_empty() {
+                found_oid = Some(oid.to_owned());
+            }
+        }
+    }
+
+    found_verdict.map(|verdict| ParsedReviewVerdict {
+        verdict,
+        candidate_oid: found_oid,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_review_trigger_respects_file_net_line_and_high_risk_boundaries() {
+        let small = DiffSummary {
+            files: 2,
+            added: 150,
+            deleted: 0,
+            net_lines: 150,
+        };
+        assert_eq!(
+            evaluate_second_review_trigger(
+                SecondReview::KeyOnly,
+                &small,
+                &["src/utils/format.rs".to_owned()]
+            ),
+            None
+        );
+
+        let three_files = DiffSummary {
+            files: 3,
+            added: 10,
+            deleted: 0,
+            net_lines: 10,
+        };
+        assert_eq!(
+            evaluate_second_review_trigger(
+                SecondReview::KeyOnly,
+                &three_files,
+                &["src/a.rs".to_owned()]
+            ),
+            Some("files_gte_3".to_owned())
+        );
+
+        let net_151 = DiffSummary {
+            files: 1,
+            added: 151,
+            deleted: 0,
+            net_lines: 151,
+        };
+        assert_eq!(
+            evaluate_second_review_trigger(
+                SecondReview::KeyOnly,
+                &net_151,
+                &["src/a.rs".to_owned()]
+            ),
+            Some("net_lines_gt_150".to_owned())
+        );
+
+        let net_neg_151 = DiffSummary {
+            files: 1,
+            added: 0,
+            deleted: 151,
+            net_lines: -151,
+        };
+        assert_eq!(
+            evaluate_second_review_trigger(
+                SecondReview::KeyOnly,
+                &net_neg_151,
+                &["src/a.rs".to_owned()]
+            ),
+            Some("net_lines_gt_150".to_owned())
+        );
+
+        for (path, expected) in [
+            ("src/Security/policy.rs", "high_risk_security"),
+            ("src/auth/token.rs", "high_risk_auth"),
+            ("src/sandbox/job.rs", "high_risk_sandbox"),
+            ("src/locks/mutex.rs", "high_risk_concurrency"),
+            ("src/state_machine.rs", "high_risk_state_machine"),
+            ("docs/OpenAPI/spec.yaml", "high_risk_public_api"),
+            ("src/db/store.rs", "high_risk_persistence"),
+        ] {
+            assert_eq!(
+                evaluate_second_review_trigger(SecondReview::KeyOnly, &small, &[path.to_owned()]),
+                Some(expected.to_owned()),
+                "path {path} did not match {expected}"
+            );
+        }
+
+        assert_eq!(
+            evaluate_second_review_trigger(SecondReview::Always, &small, &["src/a.rs".to_owned()]),
+            Some("always".to_owned())
+        );
+        assert_eq!(
+            evaluate_second_review_trigger(
+                SecondReview::Off,
+                &net_151,
+                &["src/auth/mod.rs".to_owned()]
+            ),
+            None
+        );
+    }
+}

@@ -1,0 +1,9 @@
+/target/
+/state/
+/.mcp-trash/
+orch.toml
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.DS_Store
+Thumbs.db
