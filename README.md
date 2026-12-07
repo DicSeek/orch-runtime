@@ -1,5 +1,9 @@
 # OrchRuntime
 
+[![CI](https://github.com/DicSeek/orch-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/DicSeek/orch-runtime/actions/workflows/ci.yml)
+
+> **v0.1.0 早期预览版 / Experimental**：目前仅支持 **Windows 10/11**，面向**受信本地开发环境**。**Hydrogen (GemLatch)** 为可选通道，单配 **Sol (Codex CLI)** 即可独立运行；异构二审与跨通道降级需要另一通道可用。
+
 > 面向 **Antigravity** 及任意 **MCP（Model Context Protocol）** 客户端的 **Rust 单二进制多 Agent 本地确定性编排运行时**。  
 > 以 `orch.exe` + **SQLite (WAL)** + **git worktree** + **Win32 Job Object** 承担派单、DAG 调度、隔离执行、自动质量修复、异构二审、熔断降级与原子合并，让主大脑专注规划与拍板。
 
@@ -86,7 +90,7 @@ Copy-Item orch.example.toml orch.toml
 
 编辑 `orch.toml` 中的关键字段：
 - `[workers.sol]`：配置 `provider`、`model`、`allowed_providers`、`allowed_models` 与 `credential_env`（环境变量名）。省略 `codex_bin` 时，Windows 会自动探测 `%APPDATA%\npm\codex.cmd` 与 `PATH`。
-- `[workers.hydrogen]`：配置 `gateway_endpoint_env`（环境变量名）与可选 `gemlatch_bin`。
+- `[workers.hydrogen]`：配置 `gateway_endpoint_env`（环境变量名）与可选 `gemlatch_bin`。仅启用 Sol 时仍需保留该配置节和环境变量名，可省略 `gemlatch_bin`，无需设置实际网关环境变量；将 `[runtime].second_review` 设为 `"off"` 可关闭自动异构二审，派单时选择 Sol。
 - `[repos.<repo_id>]`：设置目标仓库 `root`、未检出集成分支 `target_ref`（如 `refs/heads/orch/integration`）、`forbidden_paths` 与验收命令 `[repos.<repo_id>.checks]`。
 
 ### 3. 准备未检出目标集成分支
@@ -188,7 +192,7 @@ orch-runtime/
 │   ├── git/                       # worktree 管理、CAS update-ref 合并与对账
 │   ├── platform/                  # Win32 Job Object 与单实例互斥锁
 │   └── store/                     # SQLite WAL 事务、恢复与账本查询
-└── tests/                         # 60+ 集成与端到端测试
+└── tests/                         # 38 个集成测试；全项目共 63 个自动化测试（另含 25 个源码内单测）
 ```
 
 - [架构设计文档 v1](docs/architecture-plan-v1.md)
@@ -201,6 +205,14 @@ orch-runtime/
 
 ```powershell
 cargo fmt --all -- --check
-cargo test
 cargo clippy --all-targets -- -D warnings
+cargo test --locked
 ```
+
+## 已知限制（Known Limitations）
+
+- **平台与成熟度**：v0.1.0 为实验性早期预览版，目前仅支持 Windows 10/11；进程树管理依赖 Win32 Job Object，尚不支持 Linux/macOS。
+- **受信本地环境**：仓库验收命令继承宿主环境变量，并以当前用户权限运行。worktree 与 Job Object 提供工作区隔离和进程生命周期管理，不构成运行不受信代码的安全沙箱。
+- **大 diff 截断**：子进程 stdout/stderr 默认各最多保留 1 MiB，当前 Git 调用未将截断标志作为失败处理；大 diff 及相关审阅证据可能不完整，需拆分任务并人工复核。
+- **可选通道的边界**：仅启用 Sol 可以执行任务，但无法完成依赖 Hydrogen 的异构二审或跨通道降级；需要该通道而不可用时，任务可能转为 `needs_brain`，需人工介入。
+- **v0.2 计划加固**：验收子进程环境变量白名单、输出截断显式报错与大 diff 完整性校验、审阅证据完整性检查；这些能力尚未在 v0.1.0 实现。

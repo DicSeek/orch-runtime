@@ -31,10 +31,10 @@ model = "gpt-5-codex"
 allowed_providers = ["openai"]
 allowed_models = ["gpt-5-codex"]
 # To use a custom proxy provider/model, update both the active fields and allowlists:
-# provider = "agentrouter"
-# model = "agentrouter/gpt-6.2-sol"
-# allowed_providers = ["magpie", "agentrouter"]
-# allowed_models = ["agentrouter/gpt-6.2-sol"]
+# provider = "custom-proxy"
+# model = "custom-proxy/gpt-custom"
+# allowed_providers = ["custom-proxy"]
+# allowed_models = ["custom-proxy/gpt-custom"]
 reasoning_effort = "xhigh"
 credential_env = "ORCH_SOL_CREDENTIAL"
 

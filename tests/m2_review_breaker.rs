@@ -55,8 +55,8 @@ max_parallel = 1
 
 [workers.sol]
 codex_bin = "codex"
-provider = "magpie"
-model = "agentrouter/gpt-6.2-sol"
+provider = "openai"
+model = "gpt-5-codex"
 reasoning_effort = "xhigh"
 credential_env = "ORCH_TEST_SOL_KEY"
 

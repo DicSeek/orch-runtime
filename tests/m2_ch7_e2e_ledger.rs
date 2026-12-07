@@ -279,8 +279,8 @@ gateway_endpoint_env = "{env_name}"
 
 [workers.sol]
 codex_bin = '{}'
-provider = "magpie"
-model = "agentrouter/gpt-6.2-sol"
+provider = "openai"
+model = "gpt-5-codex"
 credential_env = "ORCH_SOL_CREDENTIAL"
 
 [repos.orch-pilot]
@@ -734,8 +734,8 @@ gateway_endpoint_env = "{env_name}"
 
 [workers.sol]
 codex_bin = '{}'
-provider = "magpie"
-model = "agentrouter/gpt-6.2-sol"
+provider = "openai"
+model = "gpt-5-codex"
 credential_env = "ORCH_SOL_CREDENTIAL"
 
 [repos.orch-pilot]
@@ -979,7 +979,7 @@ artifact_root = "{}"
 gateway_endpoint_env = "ORCH_TEST_HYDROGEN_ENDPOINT"
 
 [workers.sol]
-model = "agentrouter/gpt-6.2-sol"
+model = "gpt-5-codex"
 credential_env = "ORCH_TEST_SOL_KEY"
 
 [repos.demo]
@@ -1214,7 +1214,7 @@ artifact_root = "{}"
 gateway_endpoint_env = "ORCH_TEST_HYDROGEN_ENDPOINT"
 
 [workers.sol]
-model = "agentrouter/gpt-6.2-sol"
+model = "gpt-5-codex"
 credential_env = "ORCH_TEST_SOL_KEY"
 
 [repos.demo]

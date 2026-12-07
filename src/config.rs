@@ -12,9 +12,9 @@ use crate::domain::{
     ValidationError, MAX_QUALITY_REPAIRS, SCHEMA_VERSION,
 };
 
-pub const DEFAULT_SOL_PROVIDER: &str = "magpie";
-pub const ALLOWED_SOL_PROVIDERS: [&str; 2] = ["magpie", "agentrouter"];
-pub const SOL_MODEL: &str = "agentrouter/gpt-6.2-sol";
+pub const DEFAULT_SOL_PROVIDER: &str = "openai";
+pub const ALLOWED_SOL_PROVIDERS: [&str; 1] = ["openai"];
+pub const SOL_MODEL: &str = "gpt-5-codex";
 pub const DEFAULT_SOL_REASONING_EFFORT: &str = "xhigh";
 
 pub fn is_valid_sol_token(val: &str) -> bool {

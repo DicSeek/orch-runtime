@@ -513,8 +513,8 @@ schema_version = 1
 gateway_endpoint_env = "{env_name}"
 [workers.sol]
 codex_bin = '{}'
-provider = "magpie"
-model = "agentrouter/gpt-6.2-sol"
+provider = "openai"
+model = "gpt-5-codex"
 credential_env = "ORCH_SOL_CREDENTIAL"
 [repos.orch-pilot]
 root = '{}'
@@ -627,8 +627,8 @@ gateway_endpoint_env = "ORCH_GEMLATCH_LOCAL_ENDPOINT"
 
 [workers.sol]
 codex_bin = '{}'
-provider = "magpie"
-model = "agentrouter/gpt-6.2-sol"
+provider = "openai"
+model = "gpt-5-codex"
 credential_env = "ORCH_SOL_CREDENTIAL"
 
 [repos.orch-pilot]
@@ -898,8 +898,8 @@ gateway_endpoint_env = "{env_name}"
 
 [workers.sol]
 codex_bin = '{}'
-provider = "magpie"
-model = "agentrouter/gpt-6.2-sol"
+provider = "openai"
+model = "gpt-5-codex"
 credential_env = "ORCH_SOL_CREDENTIAL"
 
 [repos.orch-pilot]

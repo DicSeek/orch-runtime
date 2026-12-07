@@ -8,7 +8,7 @@ schema_version = 1
 gateway_endpoint_env = "ORCH_GEMLATCH_LOCAL_ENDPOINT"
 
 [workers.sol]
-model = "agentrouter/gpt-6.2-sol"
+model = "gpt-5-codex"
 credential_env = "ORCH_SOL_CREDENTIAL"
 
 [repos.orch-pilot]
@@ -20,11 +20,8 @@ target_ref = "refs/heads/orch/integration"
 #[test]
 fn parses_valid_config_with_defaults() {
     let cfg = Config::parse(base_valid_toml()).unwrap();
-    assert_eq!(cfg.workers.sol.provider, "magpie");
-    assert_eq!(
-        cfg.workers.sol.allowed_providers,
-        vec!["magpie", "agentrouter"]
-    );
+    assert_eq!(cfg.workers.sol.provider, "openai");
+    assert_eq!(cfg.workers.sol.allowed_providers, vec!["openai"]);
     assert_eq!(cfg.workers.sol.allowed_models, vec![SOL_MODEL]);
     assert_eq!(cfg.workers.sol.reasoning_effort, "xhigh");
     assert_eq!(cfg.runtime.quality_repair_limit, 2);
@@ -40,7 +37,7 @@ fn rejects_unknown_fields() {
 
 #[test]
 fn rejects_non_allowlisted_sol_model() {
-    let bad = base_valid_toml().replace("agentrouter/gpt-6.2-sol", "openai/gpt-5");
+    let bad = base_valid_toml().replace("gpt-5-codex", "openai/gpt-5");
     let err = Config::parse(&bad).unwrap_err();
     assert!(matches!(
         err,
@@ -52,19 +49,16 @@ fn rejects_non_allowlisted_sol_model() {
 }
 
 #[test]
-fn allows_agentrouter_provider_and_rejects_other_providers() {
+fn allows_default_provider_and_rejects_other_providers() {
     let ok = base_valid_toml().replace(
-        "model = \"agentrouter/gpt-6.2-sol\"",
-        "provider = \"agentrouter\"\nmodel = \"agentrouter/gpt-6.2-sol\"",
+        "model = \"gpt-5-codex\"",
+        "provider = \"openai\"\nmodel = \"gpt-5-codex\"",
     );
-    assert_eq!(
-        Config::parse(&ok).unwrap().workers.sol.provider,
-        "agentrouter"
-    );
+    assert_eq!(Config::parse(&ok).unwrap().workers.sol.provider, "openai");
 
     let bad = base_valid_toml().replace(
-        "model = \"agentrouter/gpt-6.2-sol\"",
-        "provider = \"openrouter\"\nmodel = \"agentrouter/gpt-6.2-sol\"",
+        "model = \"gpt-5-codex\"",
+        "provider = \"custom-proxy\"\nmodel = \"gpt-5-codex\"",
     );
     assert!(matches!(
         Config::parse(&bad),
@@ -115,21 +109,24 @@ fn rejects_hydrogen_max_parallel_not_one() {
 #[test]
 fn allows_custom_sol_provider_and_model_when_allowlisted() {
     let custom = base_valid_toml().replace(
-        "model = \"agentrouter/gpt-6.2-sol\"",
-        "provider = \"openai\"\nmodel = \"gpt-5-codex\"\nallowed_providers = [\"openai\"]\nallowed_models = [\"gpt-5-codex\"]",
+        "model = \"gpt-5-codex\"",
+        "provider = \"custom-proxy\"\nmodel = \"custom-proxy/gpt-custom\"\nallowed_providers = [\"custom-proxy\"]\nallowed_models = [\"custom-proxy/gpt-custom\"]",
     );
     let cfg = Config::parse(&custom).unwrap();
-    assert_eq!(cfg.workers.sol.provider, "openai");
-    assert_eq!(cfg.workers.sol.model, "gpt-5-codex");
-    assert_eq!(cfg.workers.sol.allowed_providers, vec!["openai"]);
-    assert_eq!(cfg.workers.sol.allowed_models, vec!["gpt-5-codex"]);
+    assert_eq!(cfg.workers.sol.provider, "custom-proxy");
+    assert_eq!(cfg.workers.sol.model, "custom-proxy/gpt-custom");
+    assert_eq!(cfg.workers.sol.allowed_providers, vec!["custom-proxy"]);
+    assert_eq!(
+        cfg.workers.sol.allowed_models,
+        vec!["custom-proxy/gpt-custom"]
+    );
 }
 
 #[test]
 fn rejects_empty_or_unsafe_sol_allowlist_entries() {
     let empty_providers = base_valid_toml().replace(
-        "model = \"agentrouter/gpt-6.2-sol\"",
-        "model = \"agentrouter/gpt-6.2-sol\"\nallowed_providers = []",
+        "model = \"gpt-5-codex\"",
+        "model = \"gpt-5-codex\"\nallowed_providers = []",
     );
     assert!(matches!(
         Config::parse(&empty_providers),
@@ -140,8 +137,8 @@ fn rejects_empty_or_unsafe_sol_allowlist_entries() {
     ));
 
     let empty_models = base_valid_toml().replace(
-        "model = \"agentrouter/gpt-6.2-sol\"",
-        "model = \"agentrouter/gpt-6.2-sol\"\nallowed_models = []",
+        "model = \"gpt-5-codex\"",
+        "model = \"gpt-5-codex\"\nallowed_models = []",
     );
     assert!(matches!(
         Config::parse(&empty_models),
@@ -165,8 +162,8 @@ fn rejects_empty_or_unsafe_sol_allowlist_entries() {
             .replace('"', "\\\"")
             .replace('\n', "\\n");
         let toml = base_valid_toml().replace(
-            "model = \"agentrouter/gpt-6.2-sol\"",
-            &format!("model = \"agentrouter/gpt-6.2-sol\"\nallowed_providers = [\"{escaped}\"]"),
+            "model = \"gpt-5-codex\"",
+            &format!("model = \"gpt-5-codex\"\nallowed_providers = [\"{escaped}\"]"),
         );
         assert!(
             matches!(
@@ -193,8 +190,8 @@ fn rejects_empty_or_unsafe_sol_allowlist_entries() {
             .replace('"', "\\\"")
             .replace('\n', "\\n");
         let toml = base_valid_toml().replace(
-            "model = \"agentrouter/gpt-6.2-sol\"",
-            &format!("model = \"agentrouter/gpt-6.2-sol\"\nallowed_models = [\"{escaped}\"]"),
+            "model = \"gpt-5-codex\"",
+            &format!("model = \"gpt-5-codex\"\nallowed_models = [\"{escaped}\"]"),
         );
         assert!(
             matches!(
@@ -209,7 +206,7 @@ fn rejects_empty_or_unsafe_sol_allowlist_entries() {
     }
 
     let disallowed_model = base_valid_toml().replace(
-        "model = \"agentrouter/gpt-6.2-sol\"",
+        "model = \"gpt-5-codex\"",
         "provider = \"openai\"\nmodel = \"gpt-4.1\"\nallowed_providers = [\"openai\"]\nallowed_models = [\"gpt-5-codex\"]",
     );
     assert!(matches!(

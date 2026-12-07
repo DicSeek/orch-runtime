@@ -78,7 +78,7 @@ wait_interval_ms = 25
 gateway_endpoint_env = "ORCH_GEMLATCH_LOCAL_ENDPOINT"
 
 [workers.sol]
-model = "agentrouter/gpt-6.2-sol"
+model = "gpt-5-codex"
 credential_env = "ORCH_SOL_CREDENTIAL"
 
 [repos.orch-pilot]

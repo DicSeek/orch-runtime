@@ -1,5 +1,7 @@
 # OrchRuntime 第一版项目规划
 
+> 本文为 v1 架构设计归档文档，记录当时的设计目标与实施规划；实际配置以 [README.md](../README.md) 和 [orch.example.toml](../orch.example.toml) 为准。
+
 版本 v1.1 · 2026-12-05 · 第一版架构规划（正式项目名：OrchRuntime）
 
 ## 1. 项目定位、硬约束与系统边界
@@ -10,7 +12,7 @@ OrchRuntime 是 Antigravity 下的三合一本地编排运行时。Antigravity �
 | --- | --- | --- |
 | 大脑 Neon | 用 MCP 派单和收证据，通过 Antigravity 等待任务事件，显式发出 finalize | 等待期不发起模型轮询 |
 | 工人 A Hydrogen | Gemini 4 Hydrogen 网页端，经本机 GemLatch v0.5.1 执行 | 全局单通道。Developer Mode 只读 0 弹窗，写文件需要 Allow |
-| 工人 B Sol | GPT-6.2 Sol，经本机 Codex CLI 子进程在独立 git worktree 执行 | 非交互 0 弹窗。M2 默认最多 5 个并行执行槽 |
+| 工人 B Sol | 配置白名单中的编码模型，经本机 Codex CLI 子进程在独立 git worktree 执行 | 非交互 0 弹窗。M2 默认最多 5 个并行执行槽 |
 | 运行时 | 固定规则验收工作树和产物，生成证据，依据 Neon 指令更新受控 Git 引用 | Windows 单机、本地存储、单状态写入者 |
 
 本机基线采用已核实的 Windows、`rustc 1.100.0`、`cargo 1.100.0` 和 `git 2.54.0.windows.1`。实施时由项目维护者指定一个现有 Git 仓库作为试点，登记仓库根、可合并引用、禁改规则和验收配置。工作树、状态库和产物使用运行时受控目录。机密读取规则覆盖派单上下文、工作器可见路径、日志和产物导出，凭据由原有本机集成管理。
@@ -131,7 +133,7 @@ Execution terminal --> finalize pending --> merging    --> merged
 | 分类 | 判定信号 | 状态与动作 |
 | --- | --- | --- |
 | 质量打回 | 测试失败、lint 失败、diff 范围越界 | 写入具体失败证据，使用原会话与原 worktree 修复，最多 2 次。第 3 次机验失败进 `needs_brain` |
-| 断供 | 可归因到 AgentRouter 的 402 或协议等价码 | 记 `payment_required`，本次立即切到 Hydrogen，M2 将对应通道打开熔断 10 分钟 |
+| 断供 | 可归因到所配置 provider 的 402 或协议等价码 | 记 `payment_required`，本次立即切到 Hydrogen，M2 将对应通道打开熔断 10 分钟 |
 | 限流 | 429 或结构化限流事件 | 记 `rate_limited`，立即切备路，M2 按 `Retry-After` 冷却，缺值用 60 秒 |
 | 尝试超时、断连 | worker 超出尝试上限、结构化断连或已确认的网络断开 | 记 `attempt_timeout` 或 `disconnected`，关闭 Sol 进程树后立即切备路。M2 累计连续 3 次同类故障后熔断 2 分钟 |
 | 验收环境故障 | 命令无法启动、构建工具缺失、验收命令超时、输出协议不完整 | 保留证据供 `needs_brain` 诊断，质量计数保持原值。明确的协议通道故障可归入降级 |
@@ -160,9 +162,9 @@ Sol 产出的候选由 Hydrogen 只读审，Hydrogen 写出的候选由 Sol 只�
 
 ### 5.2 执行器 B · Codex CLI / Sol
 
-- `codex_bin` 显式路径优先，其次探测 `%APPDATA%\npm\codex.cmd`，最后检查受控 PATH。已知本机路径为 `C:\Users\<you>\AppData\Roaming\npm\codex.cmd`。旧包装 `<user_home>\.gemini\config\mcp\codex-mcp-server.mjs` 由 Rust 子进程适配替代，启动、超时、降级和用量归运行时控制。
+- `codex_bin` 显式路径优先，其次探测 `%APPDATA%\npm\codex.cmd`，最后检查受控 PATH。旧版本地 MCP 包装脚本由 Rust 子进程适配替代，启动、超时、降级和用量归运行时控制。
 - 适配 `codex exec` 的结构化事件流与 `codex exec resume <session_id>`。解析器单独成模块，将结构化 stdout、stderr 和进程退出映射成统一 `WorkerEvent`。限制事件行长和缓冲，保留结构化通道分类，未知事件可跳过，缺少成功终结证据时返回解析失败。把会话 ID 与 `task_id + worker + worktree` 绑定，质量修复传验收摘要并按精确 ID resume。M1 用本机 CLI 帮助和脱敏样例验证 `--json`、stdin 输入、事件及 resume 参数。
-- 模型白名单初始只允许 `agentrouter/gpt-6.2-sol`。启动时校验配置，执行与续会话强制应用受控模型和 AgentRouter provider 配置。拒绝请求级模型或线路覆盖。用受控配置和结构化回执核查有效线路，发现漂移或无法验证配置时关闭执行。CLI 运行在任务 worktree，启用工作区写入沙箱与非交互权限策略。`.cmd` 通过受控 `cmd.exe` 调用固定 shim，校验路径和参数，简报从 stdin 传递。
+- 模型与 provider 由本地配置白名单控制。启动时校验配置，执行与续会话强制应用受控模型和 provider 配置。拒绝请求级模型或线路覆盖。用受控配置和结构化回执核查有效线路，发现漂移或无法验证配置时关闭执行。CLI 运行在任务 worktree，启用工作区写入沙箱与非交互权限策略。`.cmd` 通过受控 `cmd.exe` 调用固定 shim，校验路径和参数，简报从 stdin 传递。
 - Windows 进程运行器为每次尝试建独立 **Job Object**，设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`（`KILL_ON_JOB_CLOSE`）。优先在 `CreateProcessW` 时用 `PROC_THREAD_ATTRIBUTE_JOB_LIST` 绑定，初始线程挂起直至校验就绪。Job 句柄不可继承，限制继承句柄范围，禁止 breakaway。绑定失败直接终止启动并记错。取消、超时和服务退出关闭 Job，检查进程树退出后释放 worktree；意外退出由最后 Job 句柄关闭触发回收。机验子进程采用同一运行器与独立 Job。
 
 ### 5.3 工作树、机验与处置
@@ -177,7 +179,7 @@ Sol 产出的候选由 Hydrogen 只读审，Hydrogen 写出的候选由 Sol 只�
 - `dispatch_graph` 检查节点 ID 唯一、依赖存在、无环、仓库一致、结果节点为可写叶节点或指定的最终代码节点。每个写节点可指定一个代码父节点 `base_from`，从其已冻结且执行通过的 commit 建 worktree。多个输入节点可以汇入产物。多个代码头通过显式集成节点收敛，或将互斥代码线的最终提交列入 `result_node_ids`，由 finalize 按固定拓扑序合并并复验组合结果。
 - 只读 `recon/review` 直接读取基线或经只读挂载的上游 worktree / 固定 diff，登记读租约，不另建 worktree。普通依赖等待上游 `ready`。有 `review_of` 的显式审阅节点在父节点机验通过后的 `reviewing` 阶段即可消费其冻结候选，完成后回填父节点审阅门。自动二审优先复用匹配的显式异构审阅节点，无匹配则生成一个内部审阅节点。无有效上游的后继节点标 `skipped`，独立分支可完成。图聚合在全部节点终态时发布，全部节点 `ready` 才可整体 merge。未通过时按 `canceled > timed_out > needs_brain > failed > skipped` 选择图状态，并保留各节点原始原因。
 - `upstream_artifacts` 声明逻辑名和引用。例如 `"upstream_artifacts": {"repro": "{{recon.report_path}}", "candidate": "{{fix.diff_path}}"}`。占位符仅支持已声明依赖的 `{{node_id.report_path}}` 和 `{{node_id.diff_path}}`，运行前由服务端解析为受控只读路径。发布记录包含产物 ID、类型、相对路径、生产者节点、候选 OID、字节数和 SHA-256。先完成文件发布与校验，再登记 SQLite 并解锁后继。缺失、过期、摘要不符或引用越权直接拒绝，内容不进入 shell 拼接。
-- M2 `sol_max_parallel=5`（建议结合本机 CPU/内存与 AgentRouter 并发限流按需微调，遇到 429 触发熔断/退避）。按仓库在入队阶段把 `allowed_globs` 投影成精确文件或其最近的字面目录前缀，检验前缀祖先关系。复杂 glob 保守扩大范围，无法证明互斥视为重叠。同一锁覆盖请求入队、依赖变更及领取执行槽，避免两个并发请求同时获准。`reject` 返回冲突节点和规则。默认 `serialize` 按入队序等待，DAG 内重叠写节点须形成明确的代码继承链，无法形成安全继承时拒单。无继承关系的同一目标任务等待前项处置后重新解析基线。机验再核对实际 diff，跑偏按质量打回。
+- M2 `sol_max_parallel=5`（建议结合本机 CPU/内存与所配置 provider 的并发限流按需微调，遇到 429 触发熔断/退避）。按仓库在入队阶段把 `allowed_globs` 投影成精确文件或其最近的字面目录前缀，检验前缀祖先关系。复杂 glob 保守扩大范围，无法证明互斥视为重叠。同一锁覆盖请求入队、依赖变更及领取执行槽，避免两个并发请求同时获准。`reject` 返回冲突节点和规则。默认 `serialize` 按入队序等待，DAG 内重叠写节点须形成明确的代码继承链，无法形成安全继承时拒单。无继承关系的同一目标任务等待前项处置后重新解析基线。机验再核对实际 diff，跑偏按质量打回。
 - Rust worktree 默认独立构建目录，可配置共享 `CARGO_TARGET_DIR`。建议按仓库、工具链、目标平台及构建配置分桶，目录置于受控本地盘并测量 Cargo 锁竞争、冷启动和占盘。任务内构建、测试和 lint 使用同一约定，结果异常或并行等待偏高时切回每任务缓存。构建缓存位于 Git diff 范围之外。
 
 ## 6. 数据模型（SQLite）与配置规范
@@ -372,7 +374,7 @@ OrchRuntime/
 - [ ] 指定 M1 现有试点仓库、未检出的本地集成目标引用、验收命令 ID、全局禁改路径及部署操作者。
 - [ ] 确认 Antigravity 唤醒验证为首日开工门，确认原生事件覆盖后台命令成功与非零退出。
 - [x] 批准 `no_prompt` 为默认，写任务故障降级到 Hydrogen 只读诊断并交回 Neon；逐单授权 Allow 的场景按 `allow_human_prompt` 执行。
-- [x] 确认只锁 `agentrouter/gpt-6.2-sol`，M1 使用 10 分钟尝试期限、25 分钟任务期限和两次质量修复，M2 使用相应持久化熔断策略。
+- [x] 确认使用配置白名单中的模型与 provider，M1 使用 10 分钟尝试期限、25 分钟任务期限和两次质量修复，M2 使用相应持久化熔断策略。
 - [x] 确认 `key_only` 默认、净行数计算口径和试点仓库的高风险目录命名覆盖。
 - [x] 确认 M2 Sol 并行上限 5、路径冲突默认串行，及缓存分桶与集成分支策略。
 - [x] 确认 merge/discard 必须通过 Neon 的 `decision_token`，清理由显式 `retain/remove` 决定，并裁定失败产物保留周期。
