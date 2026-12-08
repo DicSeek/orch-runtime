@@ -42,13 +42,14 @@ impl GemLatchExecutor {
 
     pub async fn execute(&self, req: AttemptRequest) -> AttemptOutcome {
         let permit = tokio::select! {
-            _ = req.cancel.cancelled() => return AttemptOutcome::Canceled,
+            _ = req.cancel.cancelled() => return AttemptOutcome::canceled(),
             res = self.serial_gate.acquire() => match res {
                 Ok(p) => p,
                 Err(_) => return AttemptOutcome::ChannelFault {
                     failure_class: FailureClass::ExecutionError,
                     detail: "gemlatch serial gate closed".to_owned(),
                     retry_after_s: None,
+                    usage: None,
                 },
             }
         };
@@ -59,6 +60,7 @@ impl GemLatchExecutor {
                 failure_class: FailureClass::ConfigOrModelError,
                 detail: "gemlatch_bin is not configured".to_owned(),
                 retry_after_s: None,
+                usage: None,
             };
         };
         let Some(gemlatch_bin) = resolve_executable(bin_cfg) else {
@@ -66,6 +68,7 @@ impl GemLatchExecutor {
                 failure_class: FailureClass::ConfigOrModelError,
                 detail: format!("gemlatch_bin not found: {}", bin_cfg.display()),
                 retry_after_s: None,
+                usage: None,
             };
         };
 
@@ -86,6 +89,7 @@ impl GemLatchExecutor {
                 failure_class: FailureClass::ExecutionError,
                 detail: format!("failed to prepare artifact dir: {err}"),
                 retry_after_s: None,
+                usage: None,
             };
         }
 
@@ -99,6 +103,7 @@ impl GemLatchExecutor {
                 failure_class: FailureClass::ExecutionError,
                 detail: format!("failed to write brief file: {err}"),
                 retry_after_s: None,
+                usage: None,
             };
         }
 
@@ -123,6 +128,7 @@ impl GemLatchExecutor {
                     failure_class: FailureClass::ExecutionError,
                     detail: format!("failed to spawn gemlatch: {err}"),
                     retry_after_s: None,
+                    usage: None,
                 };
             }
         };
@@ -130,10 +136,10 @@ impl GemLatchExecutor {
         if output.canceled {
             self.best_effort_cancel(&gemlatch_bin, &workspace, &req.task.id)
                 .await;
-            return AttemptOutcome::Canceled;
+            return AttemptOutcome::canceled();
         }
         if output.timed_out {
-            return AttemptOutcome::TimedOut;
+            return AttemptOutcome::timed_out();
         }
 
         let report_content = fs::read_to_string(&report_path).ok();
@@ -174,8 +180,8 @@ impl GemLatchExecutor {
                 diff_stats: None,
                 usage,
             },
-            GemLatchParsedOutcome::TimedOut => AttemptOutcome::TimedOut,
-            GemLatchParsedOutcome::Canceled => AttemptOutcome::Canceled,
+            GemLatchParsedOutcome::TimedOut => AttemptOutcome::timed_out(),
+            GemLatchParsedOutcome::Canceled => AttemptOutcome::canceled(),
             GemLatchParsedOutcome::Fault {
                 failure_class,
                 detail,
@@ -183,6 +189,7 @@ impl GemLatchExecutor {
                 failure_class,
                 detail: sanitize_and_bound(&detail, &self.config, 2048),
                 retry_after_s: None,
+                usage: None,
             },
         }
     }

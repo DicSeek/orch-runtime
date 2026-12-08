@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::{domain::FailureClass, scheduler::WorkerUsage};
+use crate::domain::{FailureClass, WorkerUsage};
 
 pub const MAX_JSONL_LINE_BYTES: usize = 256 * 1024;
 
@@ -18,6 +18,7 @@ pub enum CodexParseResult {
         failure_class: FailureClass,
         detail: String,
         retry_after_s: Option<u64>,
+        usage: Option<WorkerUsage>,
     },
 }
 
@@ -27,162 +28,221 @@ pub fn parse_codex_output(
     exit_code: Option<i32>,
     last_message_from_file: Option<&str>,
 ) -> CodexParseResult {
-    let mut session_id: Option<String> = None;
-    let mut agent_message: Option<String> = None;
-    let mut saw_turn_completed = false;
-    let mut saw_turn_failed = false;
-    let mut error_messages: Vec<String> = Vec::new();
-    let mut input_tokens: Option<u64> = None;
-    let mut output_tokens: Option<u64> = None;
-    let mut cost_usd: Option<f64> = None;
-    let mut skipped_overlong_lines = 0usize;
+    let mut parser = CodexOutputParser::default();
+    parser.push(stdout);
+    parser.finish(stdout, stderr, exit_code, last_message_from_file)
+}
 
-    for raw_line in stdout.split(|&b| b == b'\n') {
-        let line_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if line_bytes.is_empty() {
-            continue;
-        }
-        if line_bytes.len() > MAX_JSONL_LINE_BYTES {
-            skipped_overlong_lines += 1;
-            continue;
-        }
-        let Ok(line_str) = std::str::from_utf8(line_bytes) else {
-            continue;
-        };
-        let trimmed = line_str.trim();
-        if !trimmed.starts_with('{') {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
+#[derive(Default)]
+pub(super) struct CodexOutputParser {
+    line: Vec<u8>,
+    overlong_line: bool,
+    skipped_overlong_line: bool,
+    session_id: Option<String>,
+    agent_message: Option<String>,
+    saw_turn_completed: bool,
+    saw_turn_failed: bool,
+    error_messages: String,
+    usage: WorkerUsage,
+    usage_snapshot: WorkerUsage,
+}
 
-        if session_id.is_none() {
-            session_id = extract_session_id(&val);
+impl CodexOutputParser {
+    pub fn push(&mut self, mut chunk: &[u8]) {
+        while let Some(end) = chunk.iter().position(|&byte| byte == b'\n') {
+            self.push_line_bytes(&chunk[..end]);
+            self.end_line();
+            chunk = &chunk[end + 1..];
         }
+        self.push_line_bytes(chunk);
+    }
 
-        if let Some(usage_obj) = val
-            .get("usage")
-            .or_else(|| val.get("response").and_then(|r| r.get("usage")))
-        {
-            if let Some(inp) = usage_obj.get("input_tokens").and_then(Value::as_u64) {
-                input_tokens = Some(input_tokens.unwrap_or(0).saturating_add(inp));
+    fn push_line_bytes(&mut self, bytes: &[u8]) {
+        if !self.overlong_line {
+            if bytes.len() <= MAX_JSONL_LINE_BYTES - self.line.len() {
+                self.line.extend_from_slice(bytes);
+            } else {
+                self.overlong_line = true;
+                self.skipped_overlong_line = true;
             }
-            if let Some(out) = usage_obj.get("output_tokens").and_then(Value::as_u64) {
-                output_tokens = Some(output_tokens.unwrap_or(0).saturating_add(out));
+        }
+    }
+
+    fn end_line(&mut self) {
+        if !self.overlong_line {
+            if let Ok(val) = serde_json::from_slice::<Value>(&self.line) {
+                self.parse_event(&val);
             }
-            if let Some(cost) = usage_obj.get("cost_usd").and_then(Value::as_f64) {
-                cost_usd = Some(cost_usd.unwrap_or(0.0) + cost);
-            }
+        }
+        self.line.clear();
+        self.overlong_line = false;
+    }
+
+    fn parse_event(&mut self, val: &Value) {
+        if self.session_id.is_none() {
+            self.session_id = extract_session_id(val);
         }
 
         let event_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        if let Some(usage) = val.get("usage").or_else(|| val.pointer("/response/usage")) {
+            let usage = parse_usage(usage);
+            if matches!(event_type, "turn.completed" | "turn.failed") {
+                self.usage_snapshot = prefer_known(usage, &self.usage_snapshot);
+            } else {
+                self.usage.add(&usage);
+            }
+        }
+
         match event_type {
             "turn.completed" => {
-                saw_turn_completed = true;
-                if let Some(msg) = extract_message_text(&val) {
-                    agent_message = Some(msg);
+                self.saw_turn_completed = true;
+                if let Some(msg) = extract_message_text(val) {
+                    self.agent_message = Some(msg);
                 }
             }
             "turn.failed" | "error" => {
-                saw_turn_failed = true;
-                if let Some(msg) = extract_error_text(&val) {
-                    error_messages.push(msg);
-                }
+                self.saw_turn_failed = true;
+                self.record_error(val);
             }
             "item.completed" => {
                 if let Some(item) = val.get("item") {
                     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
                     if matches!(item_type, "agent_message" | "message") {
                         if let Some(msg) = extract_message_text(item) {
-                            agent_message = Some(msg);
+                            self.agent_message = Some(msg);
                         }
                     } else if item_type == "error" {
-                        if let Some(msg) = extract_error_text(item) {
-                            error_messages.push(msg);
-                        }
+                        self.record_error(item);
                     }
                 }
             }
             "message" | "response.completed" => {
-                if let Some(msg) = extract_message_text(&val) {
-                    agent_message = Some(msg);
+                if let Some(msg) = extract_message_text(val) {
+                    self.agent_message = Some(msg);
                 }
             }
             _ => {}
         }
     }
 
-    let stderr_text = String::from_utf8_lossy(stderr).trim().to_owned();
-
-    if saw_turn_failed || exit_code != Some(0) {
-        let mut parts = Vec::new();
-        if !error_messages.is_empty() {
-            parts.push(error_messages.join("; "));
-        }
-        if !stderr_text.is_empty() {
-            parts.push(stderr_text);
-        }
-        if parts.is_empty() {
-            let stdout_text = String::from_utf8_lossy(stdout).trim().to_owned();
-            if !stdout_text.is_empty() {
-                parts.push(stdout_text.chars().take(600).collect());
+    fn record_error(&mut self, val: &Value) {
+        if self.error_messages.len() < 8192 {
+            if let Some(message) = extract_error_text(val) {
+                if !self.error_messages.is_empty() {
+                    self.error_messages.push_str(" | ");
+                }
+                self.error_messages.extend(message.chars().take(800));
             }
         }
-        let combined = if parts.is_empty() {
-            format!("codex exited with code {exit_code:?}")
-        } else {
-            parts.join(" | ")
-        };
-        let (failure_class, retry_after_s) = classify_codex_error(&combined);
-        return CodexParseResult::Fault {
-            failure_class,
-            detail: combined.chars().take(800).collect(),
-            retry_after_s,
-        };
     }
 
-    let file_msg = last_message_from_file
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    let has_terminal_evidence = session_id.is_some()
-        && (saw_turn_completed || agent_message.is_some() || file_msg.is_some());
-
-    if !has_terminal_evidence {
-        let detail = if skipped_overlong_lines > 0 {
-            "codex exited 0 without terminal completion evidence (overlong JSONL lines skipped)"
-                .to_owned()
-        } else {
-            "codex exited 0 without terminal completion evidence".to_owned()
-        };
-        return CodexParseResult::Fault {
-            failure_class: FailureClass::ParseError,
-            detail,
-            retry_after_s: None,
-        };
+    pub fn partial(mut self) -> (Option<String>, Option<WorkerUsage>) {
+        self.end_line();
+        let usage = self.usage();
+        (self.session_id, usage)
     }
 
-    let summary = file_msg
-        .or(agent_message)
-        .unwrap_or_else(|| "codex completed".to_owned());
+    fn usage(&self) -> Option<WorkerUsage> {
+        // A turn total can repeat usage reported by individual responses.
+        let usage = prefer_known(self.usage_snapshot.clone(), &self.usage);
+        usage.is_known().then_some(usage)
+    }
 
-    let usage = if input_tokens.is_some() || output_tokens.is_some() || cost_usd.is_some() {
-        Some(WorkerUsage {
-            input_tokens,
-            output_tokens,
-            cost_usd,
+    pub fn finish(
+        mut self,
+        stdout: &[u8],
+        stderr: &[u8],
+        exit_code: Option<i32>,
+        last_message_from_file: Option<&str>,
+    ) -> CodexParseResult {
+        self.end_line();
+        let usage = self.usage();
+        let stderr_text = String::from_utf8_lossy(stderr);
+
+        if self.saw_turn_failed || exit_code != Some(0) {
+            let mut parts = Vec::new();
+            if !self.error_messages.is_empty() {
+                parts.push(self.error_messages);
+            }
+            if !stderr_text.trim().is_empty() {
+                parts.push(stderr_text.trim().to_owned());
+            }
+            if parts.is_empty() {
+                let stdout_text = String::from_utf8_lossy(stdout);
+                if !stdout_text.trim().is_empty() {
+                    parts.push(stdout_text.trim().chars().take(600).collect());
+                }
+            }
+            let combined = if parts.is_empty() {
+                format!("codex exited with code {exit_code:?}")
+            } else {
+                parts.join(" | ")
+            };
+            let (failure_class, retry_after_s) = classify_codex_error(&combined);
+            return CodexParseResult::Fault {
+                failure_class,
+                detail: combined.chars().take(800).collect(),
+                retry_after_s,
+                usage,
+            };
+        }
+
+        let file_msg = last_message_from_file
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        if self.session_id.is_none()
+            || !(self.saw_turn_completed || self.agent_message.is_some() || file_msg.is_some())
+        {
+            let detail = if self.skipped_overlong_line {
+                "codex exited 0 without terminal completion evidence (overlong JSONL lines skipped)"
+            } else {
+                "codex exited 0 without terminal completion evidence"
+            };
+            return CodexParseResult::Fault {
+                failure_class: FailureClass::ParseError,
+                detail: detail.to_owned(),
+                retry_after_s: None,
+                usage,
+            };
+        }
+
+        CodexParseResult::Ok(CodexParsedOutput {
+            session_id: self.session_id.unwrap_or_default(),
+            summary: file_msg
+                .or(self.agent_message)
+                .unwrap_or_else(|| "codex completed".to_owned()),
+            usage,
         })
-    } else {
-        None
-    };
+    }
+}
 
-    CodexParseResult::Ok(CodexParsedOutput {
-        session_id: session_id.unwrap_or_default(),
-        summary,
-        usage,
-    })
+fn parse_usage(usage: &Value) -> WorkerUsage {
+    WorkerUsage {
+        input_tokens: usage.get("input_tokens").and_then(Value::as_u64),
+        cached_input_tokens: usage
+            .get("cached_input_tokens")
+            .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
+            .and_then(Value::as_u64),
+        output_tokens: usage.get("output_tokens").and_then(Value::as_u64),
+        reasoning_tokens: usage
+            .get("reasoning_tokens")
+            .or_else(|| usage.get("reasoning_output_tokens"))
+            .or_else(|| usage.pointer("/output_tokens_details/reasoning_tokens"))
+            .and_then(Value::as_u64),
+        cost_usd: usage.get("cost_usd").and_then(Value::as_f64),
+    }
+}
+
+fn prefer_known(first: WorkerUsage, second: &WorkerUsage) -> WorkerUsage {
+    WorkerUsage {
+        input_tokens: first.input_tokens.or(second.input_tokens),
+        cached_input_tokens: first.cached_input_tokens.or(second.cached_input_tokens),
+        output_tokens: first.output_tokens.or(second.output_tokens),
+        reasoning_tokens: first.reasoning_tokens.or(second.reasoning_tokens),
+        cost_usd: first.cost_usd.or(second.cost_usd),
+    }
 }
 
 fn extract_session_id(val: &Value) -> Option<String> {
@@ -278,6 +338,19 @@ pub fn classify_codex_error(text: &str) -> (FailureClass, Option<u64>) {
         || lower.contains("invalid config")
     {
         return (FailureClass::ConfigOrModelError, None);
+    }
+    if [
+        "approval required",
+        "requires approval",
+        "approval denied",
+        "approval policy",
+        "permission denied",
+        "sandbox denied",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+    {
+        return (FailureClass::ApprovalBlocked, None);
     }
     if lower.contains("timed out") || lower.contains("timeout") {
         return (FailureClass::Timeout, None);

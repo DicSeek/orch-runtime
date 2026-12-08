@@ -4,7 +4,11 @@ schema_version = 1
 db_path = 'state\orch.sqlite3'
 worktree_root = 'state\worktrees'
 artifact_root = 'state\artifacts'
+# Default for Hydrogen. A TaskBrief may explicitly cap its own attempt.
 attempt_timeout_s = 600
+idle_timeout_s = 180
+wall_timeout_s = 900
+timeout_resume_limit = 1
 task_deadline_s = 1500
 graph_deadline_s = 4500
 validator_timeout_s = 180
@@ -35,7 +39,7 @@ allowed_models = ["gpt-5-codex"]
 # model = "custom-proxy/gpt-custom"
 # allowed_providers = ["custom-proxy"]
 # allowed_models = ["custom-proxy/gpt-custom"]
-reasoning_effort = "xhigh"
+reasoning_effort = "high"
 credential_env = "ORCH_SOL_CREDENTIAL"
 
 [breaker]

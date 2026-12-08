@@ -1156,6 +1156,16 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
 }
 
 fn tool_definitions() -> Value {
+    let brief_schema = json!({
+        "type": "object",
+        "properties": {
+            "effort": {
+                "type": "string",
+                "enum": ["medium", "high", "xhigh"],
+                "description": "Sol reasoning effort. Defaults to the runtime Sol setting."
+            }
+        }
+    });
     json!([
         {
             "name": "dispatch",
@@ -1165,7 +1175,7 @@ fn tool_definitions() -> Value {
                 "required": ["request_id", "brief"],
                 "properties": {
                     "request_id": { "type": "string" },
-                    "brief": { "type": "object" }
+                    "brief": brief_schema
                 }
             }
         },
@@ -1179,7 +1189,10 @@ fn tool_definitions() -> Value {
                     "schema_version": { "type": "integer" },
                     "repo_id": { "type": "string" },
                     "request_id": { "type": "string" },
-                    "nodes": { "type": "array", "items": { "type": "object" } },
+                    "nodes": {
+                        "type": "array",
+                        "items": { "type": "object", "properties": { "brief": brief_schema } }
+                    },
                     "result_node_ids": { "type": "array", "items": { "type": "string" } },
                     "graph_deadline_s": { "type": "integer" }
                 }
@@ -1199,7 +1212,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "task_collect",
-            "description": "Collect a bounded (<= 3000 UTF-8 bytes) receipt and decision token for a terminal task.",
+            "description": "Collect a bounded (<= 3000 UTF-8 bytes) receipt and decision token for a terminal task or graph, including infra_exhausted.",
             "inputSchema": {
                 "type": "object",
                 "required": ["id"],
@@ -1249,7 +1262,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ledger_report",
-            "description": "Return aggregated ledger statistics over a UTC time range.",
+            "description": "Return UTC ledger totals, terminal outcomes, and coverage for each worker token field.",
             "inputSchema": {
                 "type": "object",
                 "required": ["from_utc", "to_utc"],

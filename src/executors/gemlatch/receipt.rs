@@ -118,9 +118,7 @@ pub fn parse_gemlatch_output(
         })
         .unwrap_or_else(|| "gemlatch completed".to_owned());
 
-    let usage = receipt
-        .usage
-        .filter(|u| u.input_tokens.is_some() || u.output_tokens.is_some() || u.cost_usd.is_some());
+    let usage = receipt.usage.filter(WorkerUsage::is_known);
 
     GemLatchParsedOutcome::Completed {
         session_id,

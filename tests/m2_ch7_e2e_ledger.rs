@@ -621,12 +621,9 @@ check_status = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy
     assert!(ledger_val["latency_ms"]["exec_p50_ms"].is_number());
     let total_entries = ledger_val["total_entries"].as_u64().unwrap();
     assert!(total_entries >= 4);
-    assert_eq!(
-        ledger_val["usage_coverage"]["total_attempts"],
-        total_entries
-    );
+    assert_eq!(ledger_val["usage_coverage"]["total_attempts"], 4);
     assert_eq!(ledger_val["usage_coverage"]["attempts_with_usage"], 3);
-    let expected_cov = 3.0 / total_entries as f64;
+    let expected_cov = 3.0 / 4.0;
     let actual_cov = ledger_val["usage_coverage"]["coverage_ratio"]
         .as_f64()
         .unwrap();
@@ -651,7 +648,7 @@ check_status = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy
 }
 
 #[tokio::test]
-async fn ch7_402_fault_drill_degrades_skips_review_wait_10_breaker_open_and_ledger() {
+async fn ch7_402_fault_skips_review_wait_14_breaker_open_and_ledger() {
     let dir = tempdir().unwrap();
     let (repo_root, _) = init_ch7_sandbox_repo(dir.path());
     let (port, _health_thread) = spawn_health_server();
@@ -685,7 +682,7 @@ exit 1
     )
     .unwrap();
 
-    // GemLatch shim: handles recon (for both recon node and fix degraded diagnosis)
+    // GemLatch shim handles the recon node
     let gem_ps1 = dir.path().join("gemlatch_402.ps1");
     let gem_cmd = dir.path().join("gemlatch.cmd");
     let gem_log = dir.path().join("gemlatch_402.log");
@@ -859,7 +856,7 @@ target_ref = "refs/heads/orch/integration"
         .unwrap()
         .to_owned();
 
-    // Real orch.exe wait <graph_id> -> exit code 10 (needs_brain)
+    // Real orch.exe wait <graph_id> -> exit code 14 (infra_exhausted)
     let wait_spec = CommandSpec::new(
         env!("CARGO_BIN_EXE_orch"),
         vec![
@@ -877,17 +874,52 @@ target_ref = "refs/heads/orch/integration"
         .expect("spawn orch wait");
     assert_eq!(
         wait_out.exit_code,
-        Some(10),
-        "orch wait should exit 10 (needs_brain): stdout={}, stderr={}",
+        Some(14),
+        "orch wait should exit 14 (infra_exhausted): stdout={}, stderr={}",
         String::from_utf8_lossy(&wait_out.stdout),
         String::from_utf8_lossy(&wait_out.stderr)
     );
+
+    for id in [&graph_id, &fix_id] {
+        let response = mcp
+            .handle_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "task_collect",
+                    "arguments": {"id": id}
+                }
+            }))
+            .await
+            .unwrap();
+        let (is_err, receipt) = parse_tool_text(&response);
+        assert!(!is_err, "{receipt}");
+        assert_eq!(receipt["execution_state"], "infra_exhausted");
+        assert!(receipt["decision_token"].is_string());
+    }
+
+    let log = fs::read_to_string(cfg.runtime.db_path.with_file_name("events.jsonl")).unwrap();
+    let events: BTreeMap<String, String> = log
+        .lines()
+        .map(|line| {
+            let event: Value = serde_json::from_str(line).unwrap();
+            (
+                event["task_id"].as_str().unwrap().to_owned(),
+                event["outcome"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(log.lines().count(), 3);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[&fix_id], "infra_exhausted");
+    assert_eq!(events[&review_id], "skipped");
 
     {
         let st = store_arc.lock().unwrap();
         assert_eq!(
             st.get_task(&fix_id).unwrap().execution_state,
-            ExecutionState::NeedsBrain
+            ExecutionState::InfraExhausted
         );
         assert_eq!(
             st.get_task(&review_id).unwrap().execution_state,
@@ -902,8 +934,8 @@ target_ref = "refs/heads/orch/integration"
         .collect();
     assert_eq!(
         gem_calls.len(),
-        2,
-        "expected recon + degraded diagnosis calls: {gem_calls_raw}"
+        1,
+        "expected one recon call: {gem_calls_raw}"
     );
     for call in gem_calls {
         assert!(call.contains("--template recon"));
@@ -949,9 +981,9 @@ target_ref = "refs/heads/orch/integration"
     let (is_err, ledger_val) = parse_tool_text(&ledger_resp);
     assert!(!is_err, "ledger_report failed: {ledger_val}");
     assert_eq!(ledger_val["failure_classes"]["payment_required_402"], 1);
-    assert_eq!(ledger_val["downgrade_stats"]["downgraded_to_hydrogen"], 1);
+    assert_eq!(ledger_val["downgrade_stats"]["downgraded_to_hydrogen"], 0);
     assert_eq!(ledger_val["execution_outcomes"]["ready"], 1);
-    assert_eq!(ledger_val["execution_outcomes"]["needs_brain"], 1);
+    assert_eq!(ledger_val["execution_outcomes"]["infra_exhausted"], 1);
     assert_eq!(ledger_val["execution_outcomes"]["skipped"], 1);
 
     shutdown.cancel();
@@ -1036,6 +1068,7 @@ target_ref = "refs/heads/main"
             checks: vec![],
             upstream_artifacts: BTreeMap::new(),
             attempt_timeout_s: Some(30),
+            effort: None,
             task_deadline_s: Some(120),
             interaction_policy: Some(InteractionPolicy::NoPrompt),
             second_review: None,
@@ -1102,7 +1135,9 @@ target_ref = "refs/heads/main"
                 failure_class: None,
                 duration_ms: exec_ms[idx] as u64,
                 input_tokens: in_tok,
+                cached_input_tokens: (idx == 0).then_some(40),
                 output_tokens: out_tok,
+                reasoning_tokens: (idx < 2).then_some(5),
                 cost_usd: None,
             })
             .unwrap();
@@ -1191,6 +1226,19 @@ target_ref = "refs/heads/main"
     assert_eq!(val["usage_coverage_ratio"], 0.5);
     assert_eq!(val["by_channel"]["sol"]["input_tokens_sum"], 200);
     assert_eq!(val["by_channel"]["sol"]["output_tokens_sum"], 50);
+    assert_eq!(val["by_channel"]["sol"]["total_cached_input_tokens"], 40);
+    assert_eq!(val["by_channel"]["sol"]["total_reasoning_tokens"], 10);
+    let coverage = &val["usage_coverage"];
+    assert_eq!(coverage["attempts_with_complete_token_usage"], 1);
+    assert_eq!(coverage["complete_token_coverage_ratio"], 0.25);
+    assert_eq!(
+        coverage["token_fields"]["cached_input_tokens"]["coverage_ratio"],
+        0.25
+    );
+    assert_eq!(
+        coverage["token_fields"]["reasoning_tokens"]["total_tokens"],
+        10
+    );
     assert!(val["by_channel"]["hydrogen"]["input_tokens_sum"].is_null());
     assert!(val["by_channel"]["hydrogen"]["output_tokens_sum"].is_null());
     assert_eq!(val["by_channel"]["hydrogen"]["known_usage_entries"], 0);
@@ -1254,6 +1302,7 @@ target_ref = "refs/heads/main"
         checks: vec![],
         upstream_artifacts: BTreeMap::new(),
         attempt_timeout_s: Some(30),
+        effort: None,
         task_deadline_s: Some(120),
         interaction_policy: Some(InteractionPolicy::NoPrompt),
         second_review: None,

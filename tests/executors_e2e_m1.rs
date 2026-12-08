@@ -116,6 +116,7 @@ fn sample_task_record(access: Access, kind: &str, policy: Option<InteractionPoli
             checks: vec![],
             upstream_artifacts: BTreeMap::new(),
             attempt_timeout_s: Some(30),
+            effort: None,
             task_deadline_s: Some(120),
             interaction_policy: policy,
             second_review: None,
@@ -158,7 +159,8 @@ fn codex_jsonl_parser_covers_success_faults_unknown_events_and_missing_terminal_
         "{\"type\":\"thread.started\",\"thread_id\":\"thr_abc123\"}\n",
         "{\"type\":\"unknown.telemetry.v2\",\"nested\":{\"x\":1}}\n",
         "{\"type\":\"item.completed\",\"item\":{\"id\":\"i1\",\"type\":\"agent_message\",\"text\":\"Fixed sorting\"}}\n",
-        "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":321,\"output_tokens\":89}}\n"
+        "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":321,\"output_tokens\":89}}}\n",
+        "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":321,\"cached_input_tokens\":55,\"output_tokens\":89,\"reasoning_output_tokens\":9}}\n"
     );
     match parse_codex_output(stdout.as_bytes(), b"", Some(0), None) {
         CodexParseResult::Ok(out) => {
@@ -168,7 +170,9 @@ fn codex_jsonl_parser_covers_success_faults_unknown_events_and_missing_terminal_
                 out.usage,
                 Some(WorkerUsage {
                     input_tokens: Some(321),
+                    cached_input_tokens: Some(55),
                     output_tokens: Some(89),
+                    reasoning_tokens: Some(9),
                     cost_usd: None,
                 })
             );
@@ -319,6 +323,7 @@ fn gemlatch_14_exit_codes_and_arg_construction_match_contract() {
         read_only_diagnosis: true,
         resume_session_id: None,
         repair_feedback: Some("Sol 402 fault".to_owned()),
+        timeout_resume: false,
         timeout: Duration::from_secs(90),
         cancel: CancellationToken::new(),
     };
@@ -366,6 +371,7 @@ fn gemlatch_14_exit_codes_and_arg_construction_match_contract() {
         read_only_diagnosis: false,
         resume_session_id: None,
         repair_feedback: None,
+        timeout_resume: false,
         timeout: Duration::from_secs(60),
         cancel: CancellationToken::new(),
     };
@@ -802,6 +808,17 @@ check_add = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", 
         .unwrap();
     assert_eq!(resolved_integ, new_oid);
 
+    let log = fs::read_to_string(cfg.runtime.db_path.with_file_name("events.jsonl")).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    let event: Value = serde_json::from_str(&log).unwrap();
+    assert_eq!(event["task_id"], task_id);
+    assert_eq!(event["effort"], "high");
+    assert_eq!(event["outcome"], "ready");
+    assert_eq!(
+        event["checks"],
+        serde_json::to_value(&receipt.checks).unwrap()
+    );
+
     let main_status = run_git_sync(&repo_root, &["status", "--porcelain"]);
     assert!(main_status.is_empty(), "main worktree must remain clean");
 
@@ -827,15 +844,45 @@ check_add = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", 
 }
 
 #[tokio::test]
-async fn e2e_sandbox_git_sol_402_degrades_to_hydrogen_readonly_diagnosis_and_ledger() {
+async fn codex_wall_timeout_resumes_same_session_once_and_keeps_partial_usage() {
     let dir = tempdir().unwrap();
     let (repo_root, _) = init_sandbox_repo(dir.path());
 
-    // Codex shim always returns 402
+    let codex_ps1 = dir.path().join("codex_timeout.ps1");
     let codex_cmd = dir.path().join("codex.cmd");
+    let codex_log = dir.path().join("codex_args.log");
+    let resume_prompt = dir.path().join("resume_prompt.txt");
+    fs::write(
+        &codex_ps1,
+        format!(
+            r#"
+$rawArgs = $env:CODEX_SHIM_ARGS
+Add-Content -LiteralPath '{}' -Value $rawArgs
+$prompt = [Console]::In.ReadToEnd()
+if ($rawArgs -match '\bresume\b') {{
+    [System.IO.File]::WriteAllText('{}', $prompt)
+    if (!(Test-Path -LiteralPath 'src/partial.txt')) {{ exit 7 }}
+}} else {{
+    Set-Content -LiteralPath 'src/partial.txt' -Value 'worktree progress'
+}}
+[Console]::WriteLine('{{"type":"thread.started","thread_id":"sess_wall_1"}}')
+[Console]::WriteLine(('x' * 1100000))
+[Console]::WriteLine('{{"type":"response.completed","response":{{"usage":{{"input_tokens":10,"input_tokens_details":{{"cached_tokens":4}},"output_tokens":6,"output_tokens_details":{{"reasoning_tokens":2}}}}}}}}')
+[Console]::Write('{{"type":"item.started"')
+[Console]::Out.Flush()
+Start-Sleep -Seconds 60
+"#,
+            codex_log.to_string_lossy().replace('\'', "''"),
+            resume_prompt.to_string_lossy().replace('\'', "''"),
+        ),
+    )
+    .unwrap();
     fs::write(
         &codex_cmd,
-        "@echo off\r\necho {\"type\":\"turn.failed\",\"error\":{\"message\":\"402 Payment Required\"}}\r\nexit /b 1\r\n",
+        format!(
+            "@echo off\r\nset \"CODEX_SHIM_ARGS=%*\"\r\npowershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"\r\n",
+            codex_ps1.display(),
+        ),
     )
     .unwrap();
 
@@ -890,6 +937,8 @@ db_path = "state/orch.sqlite3"
 worktree_root = "state/worktrees"
 artifact_root = "state/artifacts"
 wait_interval_ms = 50
+wall_timeout_s = 3
+idle_timeout_s = 15
 interaction_policy = "no_prompt"
 
 [workers.hydrogen]
@@ -958,13 +1007,15 @@ target_ref = "refs/heads/orch/integration"
             "params": {
                 "name": "dispatch",
                 "arguments": {
-                    "request_id": "req_e2e_402",
+                    "request_id": "req_e2e_wall_timeout",
                     "brief": {
                         "schema_version": 1,
                         "repo_id": "orch-pilot",
                         "kind": "fix",
                         "access": "write",
-                        "objective": "fix add bug",
+                        "objective": "fix add bug with unique task objective",
+                        "effort": "medium",
+                        "allowed_globs": ["src/**"],
                         "interaction_policy": "no_prompt"
                     }
                 }
@@ -993,17 +1044,61 @@ target_ref = "refs/heads/orch/integration"
         .expect("spawn orch wait");
     assert_eq!(
         wait_out.exit_code,
-        Some(10),
-        "orch wait should exit 10 (needs_brain): stdout={}, stderr={}",
+        Some(14),
+        "orch wait should exit 14 (infra_exhausted): stdout={}, stderr={}",
         String::from_utf8_lossy(&wait_out.stdout),
         String::from_utf8_lossy(&wait_out.stderr)
     );
 
-    let recorded_gem_args = fs::read_to_string(&gem_args_log).unwrap();
-    assert!(recorded_gem_args.contains("--template recon"));
-    assert!(recorded_gem_args.contains("--approval-timeout-sec 0"));
-    assert!(!recorded_gem_args.contains("--acceptance"));
-    assert!(!recorded_gem_args.contains("--cross-review"));
+    let wait_json: Value = serde_json::from_slice(&wait_out.stdout).unwrap();
+    assert_eq!(wait_json["execution_state"], "infra_exhausted");
+    assert_eq!(wait_json["reason_code"], "wall_timeout");
+    assert!(!gem_args_log.exists());
+    let calls = fs::read_to_string(&codex_log).unwrap();
+    let calls: Vec<_> = calls.lines().collect();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].starts_with("exec --json"));
+    assert!(calls[1].starts_with("exec resume --json"));
+    assert!(calls[1].ends_with(" sess_wall_1 -"));
+    assert!(calls
+        .iter()
+        .all(|call| call.contains("model_reasoning_effort=medium")));
+    let prompt = fs::read_to_string(resume_prompt).unwrap();
+    assert!(prompt.contains("wall timeout"));
+    assert!(prompt.contains("fix add bug with unique task objective"));
+    assert!(!prompt.contains("Acceptance verification failed"));
+
+    let log_path = cfg.runtime.db_path.with_file_name("events.jsonl");
+    // The scheduler flushes after the terminal transaction commits.
+    let events = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(log) = fs::read_to_string(&log_path) {
+                if log.ends_with('\n') {
+                    break log;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(events.lines().count(), 1);
+    assert!(!events.contains("unique task objective"));
+    let event: Value = serde_json::from_str(events.trim_end()).unwrap();
+    assert_eq!(event["task_id"], task_id);
+    assert_eq!(event["repo_id"], "orch-pilot");
+    assert_eq!(event["kind"], "fix");
+    assert_eq!(event["worker"], "sol");
+    assert_eq!(event["effort"], "medium");
+    assert!(event["duration_ms"].as_u64().unwrap() >= 5000);
+    assert_eq!(event["outcome"], "infra_exhausted");
+    assert_eq!(event["checks"], json!({}));
+    assert_eq!(
+        event["usage"],
+        json!({
+            "input_tokens": 20, "cached_input_tokens": 8, "output_tokens": 12, "reasoning_tokens": 4
+        })
+    );
 
     let to_utc = Utc::now() + chrono::TimeDelta::minutes(1);
     let ledger_resp = mcp
@@ -1023,15 +1118,177 @@ target_ref = "refs/heads/orch/integration"
         .unwrap();
     let (is_err, ledger_val) = parse_tool_text(&ledger_resp);
     assert!(!is_err, "ledger_report failed: {ledger_val}");
-    assert_eq!(ledger_val["failure_classes"]["payment_required_402"], 1);
-    assert_eq!(ledger_val["by_channel"]["sol"]["failed"], 1);
-    assert_eq!(ledger_val["by_channel"]["hydrogen"]["degraded"], 1);
+    assert_eq!(ledger_val["failure_classes"]["timeout"], 2);
+    assert_eq!(ledger_val["by_channel"]["sol"]["failed"], 2);
+    assert_eq!(
+        ledger_val["usage_coverage"]["attempts_with_complete_token_usage"],
+        2
+    );
+    assert_eq!(ledger_val["execution_outcomes"]["infra_exhausted"], 1);
+    assert!(ledger_val["by_channel"].get("hydrogen").is_none());
 
     shutdown.cancel();
     let _ = bg_handle.await;
     unsafe {
         std::env::remove_var(env_name);
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn canceled_codex_exports_after_partial_usage_is_committed() {
+    use orch_runtime::scheduler::{
+        AttemptOutcome, BoxFuture, MockAcceptanceRunner, MockFinalizeHandler, MockHealthChecker,
+        WorkerExecutor,
+    };
+
+    struct GatedWorker {
+        inner: RealWorkerExecutor,
+        finished: CancellationToken,
+        release: CancellationToken,
+    }
+
+    impl WorkerExecutor for GatedWorker {
+        fn execute<'a>(&'a self, req: AttemptRequest) -> BoxFuture<'a, AttemptOutcome> {
+            Box::pin(async move {
+                let outcome = self.inner.execute(req).await;
+                self.finished.cancel();
+                self.release.cancelled().await;
+                outcome
+            })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let marker = dir.path().join("usage-emitted");
+    let script = dir.path().join("codex_cancel.ps1");
+    let shim = dir.path().join("codex.cmd");
+    fs::write(
+        &script,
+        format!(
+            r#"
+[Console]::WriteLine('{{"type":"thread.started","thread_id":"session_before_cancel"}}')
+[Console]::WriteLine('{{"type":"response.completed","response":{{"usage":{{"input_tokens":32,"cached_input_tokens":13,"output_tokens":9,"reasoning_tokens":4}}}}}}')
+[Console]::Write('{{"type":"unfinished"')
+[Console]::Out.Flush()
+[System.IO.File]::WriteAllText('{}', 'ready')
+Start-Sleep -Seconds 60
+"#,
+            marker.to_string_lossy().replace('\'', "''"),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &shim,
+        format!(
+            "@echo off\r\npowershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"\r\n",
+            script.display(),
+        ),
+    )
+    .unwrap();
+
+    let mut cfg = Config::parse(include_str!("../orch.example.toml")).unwrap();
+    cfg.runtime.db_path = dir.path().join("orch.sqlite3");
+    cfg.runtime.artifact_root = dir.path().join("artifacts");
+    cfg.repos.get_mut("orch-pilot").unwrap().root = dir.path().to_owned();
+    cfg.workers.sol.codex_bin = shim;
+    let mut store = Store::open(&cfg.runtime.db_path).unwrap();
+    store.sync_repos(&cfg).unwrap();
+    let task = sample_task_record(Access::Write, "fix", None);
+    let task_id = store
+        .enqueue_task_idempotent(
+            "dispatch",
+            "cancel_partial_usage",
+            &task.brief,
+            &task.base_oid,
+            cfg.runtime.task_defaults(),
+        )
+        .unwrap()
+        .receipt
+        .id;
+    let db_path = cfg.runtime.db_path.clone();
+    let log_path = db_path.with_file_name("events.jsonl");
+    let store = Arc::new(Mutex::new(store));
+    let finished = CancellationToken::new();
+    let release = CancellationToken::new();
+    let worker = GatedWorker {
+        inner: RealWorkerExecutor::new(Arc::clone(&store), cfg.clone()),
+        finished: finished.clone(),
+        release: release.clone(),
+    };
+    let scheduler = Arc::new(Scheduler::new(
+        Arc::clone(&store),
+        cfg,
+        Arc::new(worker),
+        Arc::new(MockAcceptanceRunner::default()),
+        Arc::new(MockFinalizeHandler),
+        Arc::new(MockHealthChecker::default()),
+    ));
+    let running_scheduler = Arc::clone(&scheduler);
+    let runner = tokio::spawn(async move { running_scheduler.run_once().await.unwrap() });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !marker.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Codex shim emitted usage");
+    assert_eq!(
+        scheduler.cancel_task(&task_id, None).unwrap(),
+        (true, ExecutionState::Canceled)
+    );
+    tokio::time::timeout(Duration::from_secs(5), finished.cancelled())
+        .await
+        .expect("cancel killed the Codex process promptly");
+    assert!(
+        !log_path.exists(),
+        "the active attempt still owns its final usage"
+    );
+
+    release.cancel();
+    assert!(runner.await.unwrap());
+    scheduler.recover_on_startup().unwrap();
+    let log = fs::read_to_string(log_path).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    let event: Value = serde_json::from_str(&log).unwrap();
+    assert_eq!(event["task_id"], task_id);
+    assert_eq!(event["outcome"], "canceled");
+    assert_eq!(
+        event["usage"],
+        json!({"input_tokens": 32, "cached_input_tokens": 13, "output_tokens": 9, "reasoning_tokens": 4})
+    );
+    let duration = event["duration_ms"].as_u64().unwrap();
+    assert!(duration > 0);
+
+    let store = store.lock().unwrap();
+    let now = Utc::now();
+    let report = store
+        .ledger_report(
+            now - chrono::TimeDelta::minutes(1),
+            now + chrono::TimeDelta::minutes(1),
+        )
+        .unwrap();
+    assert_eq!(report.by_channel["sol"].total_duration_ms, duration);
+    assert_eq!(report.usage_coverage.total_attempts, 1);
+    assert_eq!(
+        report.usage_coverage.complete_token_coverage_ratio,
+        Some(1.0)
+    );
+    assert!(store
+        .get_latest_task_artifact(&task_id, "transcript")
+        .unwrap()
+        .is_some());
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let (status, session): (String, String) = conn
+        .query_row(
+            "SELECT status, session_id FROM attempts WHERE task_id = ?1",
+            [&task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(status, "canceled");
+    assert_eq!(session, "session_before_cancel");
 }
 
 #[cfg(windows)]

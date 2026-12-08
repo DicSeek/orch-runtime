@@ -15,13 +15,15 @@ use tempfile::tempdir;
 use orch_runtime::{
     config::Config,
     domain::{
-        Access, ExecutionState, FailureClass, FinalizeState, Receipt, TaskBrief, TaskDefaults,
+        Access, ExecutionState, FailureClass, FinalizeState, Receipt, TaskBrief, Worker,
         RECEIPT_MAX_BYTES,
     },
     mcp::McpServer,
+    platform::CommandTimeout,
     scheduler::{
-        AcceptanceOutcome, AttemptOutcome, ChannelHealthStatus, MockAcceptanceRunner,
-        MockFinalizeHandler, MockHealthChecker, MockWorkerExecutor, Scheduler,
+        AcceptanceOutcome, AttemptOutcome, AttemptRequest, BoxFuture, Clock, MockAcceptanceRunner,
+        MockClock, MockFinalizeHandler, MockHealthChecker, MockWorkerExecutor, Scheduler,
+        WorkerExecutor,
     },
     store::Store,
 };
@@ -74,6 +76,7 @@ fn sample_write_brief(request_id: Option<&str>) -> TaskBrief {
         checks: vec!["rust_status_test".to_owned()],
         upstream_artifacts: BTreeMap::new(),
         attempt_timeout_s: Some(30),
+        effort: None,
         task_deadline_s: Some(120),
         interaction_policy: None,
         second_review: None,
@@ -476,114 +479,177 @@ async fn test_3_quality_repair_loop_passes_on_3rd_attempt_and_needs_brain_after_
 }
 
 #[tokio::test]
-async fn test_4_sol_402_fault_degrades_to_hydrogen_readonly_diagnosis_and_records_ledger() {
-    let dir = tempdir().unwrap();
-    let (_cfg_path, cfg) = write_test_config(dir.path());
-    let mut store = Store::open(&cfg.runtime.db_path).unwrap();
-    store.sync_repos(&cfg).unwrap();
-    let enq = store
-        .enqueue_task_idempotent(
-            "dispatch",
-            "req_402",
-            &sample_write_brief(None),
-            "base0",
-            cfg.runtime.task_defaults(),
-        )
-        .unwrap();
+async fn write_faults_stay_on_sol_and_preserve_permission_blockers() {
+    for failure_class in [
+        FailureClass::Timeout,
+        FailureClass::Disconnected,
+        FailureClass::RateLimited429,
+        FailureClass::ExecutionError,
+        FailureClass::PaymentRequired402,
+        FailureClass::ApprovalBlocked,
+    ] {
+        let dir = tempdir().unwrap();
+        let (_cfg_path, cfg) = write_test_config(dir.path());
+        let mut store = Store::open(&cfg.runtime.db_path).unwrap();
+        store.sync_repos(&cfg).unwrap();
+        let enq = store
+            .enqueue_task_idempotent(
+                "dispatch",
+                "req_sol_fault",
+                &sample_write_brief(None),
+                "base0",
+                cfg.runtime.task_defaults(),
+            )
+            .unwrap();
 
-    let worker = Arc::new(MockWorkerExecutor::with_outcomes([
-        AttemptOutcome::ChannelFault {
-            failure_class: FailureClass::PaymentRequired402,
-            detail: "insufficient credits".to_owned(),
-            retry_after_s: None,
-        },
-    ]));
+        let worker = Arc::new(MockWorkerExecutor::with_outcomes([
+            AttemptOutcome::ChannelFault {
+                failure_class,
+                detail: "worker fault".to_owned(),
+                retry_after_s: None,
+                usage: None,
+            },
+        ]));
+        let store = Arc::new(Mutex::new(store));
+        let scheduler = Scheduler::new(
+            Arc::clone(&store),
+            cfg,
+            Arc::clone(&worker) as _,
+            Arc::new(MockAcceptanceRunner::default()),
+            Arc::new(MockFinalizeHandler),
+            Arc::new(MockHealthChecker::default()),
+        );
+        assert!(scheduler.run_once().await.unwrap());
 
-    let store_arc = Arc::new(Mutex::new(store));
-    let scheduler = Scheduler::new(
-        Arc::clone(&store_arc),
-        cfg,
-        Arc::clone(&worker) as _,
-        Arc::new(MockAcceptanceRunner::default()),
-        Arc::new(MockFinalizeHandler),
-        Arc::new(MockHealthChecker::default()),
-    );
-
-    assert!(scheduler.run_once().await.unwrap());
-
-    let reqs = worker.recorded_requests();
-    assert_eq!(reqs.len(), 2);
-    assert_eq!(reqs[0].worker, orch_runtime::domain::Worker::Sol);
-    assert!(!reqs[0].read_only_diagnosis);
-    assert_eq!(reqs[1].worker, orch_runtime::domain::Worker::Hydrogen);
-    assert!(reqs[1].read_only_diagnosis);
-
-    {
-        let store_guard = store_arc.lock().unwrap();
-        let snap = store_guard.get_task(&enq.receipt.id).unwrap();
-        assert_eq!(snap.execution_state, ExecutionState::NeedsBrain);
-        assert_eq!(snap.reason_code, "sol_degraded_to_hydrogen_diagnosis");
-
-        let report = store_guard
+        let reqs = worker.recorded_requests();
+        assert_eq!(reqs.len(), 1, "{failure_class:?}");
+        assert_eq!(reqs[0].worker, Worker::Sol);
+        let store = store.lock().unwrap();
+        let snap = store.get_task(&enq.receipt.id).unwrap();
+        let expected_state = if failure_class == FailureClass::ApprovalBlocked {
+            ExecutionState::NeedsBrain
+        } else {
+            ExecutionState::InfraExhausted
+        };
+        assert_eq!(snap.execution_state, expected_state);
+        assert_eq!(snap.reason_code, failure_class.as_str());
+        let report = store
             .ledger_report(
                 Utc::now() - TimeDelta::minutes(5),
                 Utc::now() + TimeDelta::minutes(5),
             )
             .unwrap();
-        assert_eq!(
-            report.failure_classes.get("payment_required_402").copied(),
-            Some(1)
-        );
-        assert_eq!(report.by_channel["hydrogen"].degraded, 1);
+        assert_eq!(report.failure_classes[failure_class.as_str()], 1);
+        assert_eq!(report.downgrade_stats.downgraded_to_hydrogen, 0);
+    }
+}
+
+#[tokio::test]
+async fn sol_wall_timeout_resume_at_task_deadline_is_infra_exhausted() {
+    const WALL_S: u64 = 9;
+
+    struct TimeoutWorker {
+        clock: Arc<MockClock>,
+        requests: Mutex<Vec<AttemptRequest>>,
     }
 
-    // Also verify when Hydrogen is unavailable, Sol 402 goes straight to needs_brain
-    let mut brief2 = sample_write_brief(None);
-    brief2.allowed_globs = vec!["tests/**".to_owned()];
-    let enq2 = store_arc
-        .lock()
-        .unwrap()
-        .enqueue_task_idempotent(
-            "dispatch",
-            "req_402_no_h",
-            &brief2,
-            "base0",
-            TaskDefaults::default(),
+    impl WorkerExecutor for TimeoutWorker {
+        fn execute<'a>(&'a self, req: AttemptRequest) -> BoxFuture<'a, AttemptOutcome> {
+            Box::pin(async move {
+                let deadline = req.task.deadline_at.unwrap();
+                let wall = self.clock.now_utc() + TimeDelta::seconds(WALL_S as i64);
+                self.clock.set(deadline.min(wall));
+                let session_id = (req.attempt_no == 1).then(|| "original_session".to_owned());
+                self.requests.lock().unwrap().push(req);
+                AttemptOutcome::TimedOut {
+                    kind: Some(CommandTimeout::Wall),
+                    session_id,
+                    usage: None,
+                }
+            })
+        }
+    }
+
+    // Scale the default 900s/1500s budgets down to 9s/15s and advance the clock without sleeping.
+    for (deadline_s, budgets, expected_state, expected_reason) in [
+        (
+            15,
+            &[9, 6][..],
+            ExecutionState::InfraExhausted,
+            "wall_timeout",
+        ),
+        (
+            6,
+            &[6][..],
+            ExecutionState::TimedOut,
+            "task_deadline_exceeded",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let (_, mut cfg) = write_test_config(dir.path());
+        cfg.runtime.wall_timeout_s = WALL_S;
+        cfg.runtime.task_deadline_s = deadline_s;
+        let mut store = Store::open(&cfg.runtime.db_path).unwrap();
+        store.sync_repos(&cfg).unwrap();
+        let brief = TaskBrief {
+            attempt_timeout_s: None,
+            task_deadline_s: None,
+            ..sample_write_brief(None)
+        };
+        let task_id = store
+            .enqueue_task_idempotent(
+                "dispatch",
+                "req_sol_timeout",
+                &brief,
+                "base0",
+                cfg.runtime.task_defaults(),
+            )
+            .unwrap()
+            .receipt
+            .id;
+        let deadline = store.get_task(&task_id).unwrap().deadline_at.unwrap();
+        let clock = Arc::new(MockClock::new(
+            deadline - TimeDelta::seconds(deadline_s as i64),
+        ));
+        let worker = Arc::new(TimeoutWorker {
+            clock: Arc::clone(&clock),
+            requests: Mutex::new(Vec::new()),
+        });
+        let store = Arc::new(Mutex::new(store));
+        let scheduler = Scheduler::new(
+            Arc::clone(&store),
+            cfg,
+            Arc::clone(&worker) as _,
+            Arc::new(MockAcceptanceRunner::default()),
+            Arc::new(MockFinalizeHandler),
+            Arc::new(MockHealthChecker::default()),
         )
-        .unwrap();
-    let health = Arc::new(MockHealthChecker::default());
-    health.set_status(ChannelHealthStatus {
-        worker: orch_runtime::domain::Worker::Hydrogen,
-        available: false,
-        breaker_state: "open".to_owned(),
-        open_until: None,
-        consecutive_failures: 0,
-        last_failure_class: Some(FailureClass::Disconnected),
-        detail: Some("offline".to_owned()),
-    });
-    let worker2 = Arc::new(MockWorkerExecutor::with_outcomes([
-        AttemptOutcome::ChannelFault {
-            failure_class: FailureClass::PaymentRequired402,
-            detail: "no credits".to_owned(),
-            retry_after_s: None,
-        },
-    ]));
-    let scheduler2 = Scheduler::new(
-        Arc::clone(&store_arc),
-        scheduler.config().clone(),
-        worker2,
-        Arc::new(MockAcceptanceRunner::default()),
-        Arc::new(MockFinalizeHandler),
-        health,
-    );
-    assert!(scheduler2.run_once().await.unwrap());
-    let snap2 = store_arc
-        .lock()
-        .unwrap()
-        .get_task(&enq2.receipt.id)
-        .unwrap();
-    assert_eq!(snap2.execution_state, ExecutionState::NeedsBrain);
-    assert_eq!(snap2.reason_code, "payment_required_402");
+        .with_clock(clock.clone());
+        assert!(scheduler.run_once().await.unwrap());
+        assert_eq!(clock.now_utc(), deadline);
+
+        let requests = worker.requests.lock().unwrap();
+        assert_eq!(requests.len(), budgets.len());
+        for (req, &budget) in requests.iter().zip(budgets) {
+            assert_eq!(req.worker, Worker::Sol);
+            assert!(
+                (Duration::from_secs(budget - 1)..=Duration::from_secs(budget))
+                    .contains(&req.timeout)
+            );
+        }
+        assert!(!requests[0].timeout_resume);
+        assert!(requests[0].resume_session_id.is_none());
+        if let Some(resume) = requests.get(1) {
+            assert!(resume.timeout_resume);
+            assert_eq!(
+                resume.resume_session_id.as_deref(),
+                Some("original_session")
+            );
+        }
+        let task = store.lock().unwrap().get_task(&task_id).unwrap();
+        assert_eq!(task.execution_state, expected_state);
+        assert_eq!(task.reason_code, expected_reason);
+    }
 }
 
 #[test]
@@ -683,16 +749,9 @@ fn test_5_cli_wait_and_status_exit_codes_and_readonly_behavior() {
                         )
                         .unwrap();
                 }
-                ExecutionState::Failed => {
+                ExecutionState::Failed | ExecutionState::InfraExhausted => {
                     store
-                        .transition_execution_state(
-                            &id,
-                            0,
-                            ExecutionState::Failed,
-                            "fail",
-                            None,
-                            None,
-                        )
+                        .transition_execution_state(&id, 0, state, "fail", None, None)
                         .unwrap();
                 }
                 ExecutionState::TimedOut => {
@@ -730,6 +789,7 @@ fn test_5_cli_wait_and_status_exit_codes_and_readonly_behavior() {
     let t_fail = make_task("cli_11", Some(ExecutionState::Failed));
     let t_to = make_task("cli_12", Some(ExecutionState::TimedOut));
     let t_can = make_task("cli_13", Some(ExecutionState::Canceled));
+    let t_infra = make_task("cli_14", Some(ExecutionState::InfraExhausted));
     let t_live_timeout = make_task("cli_20", None);
     let t_live_bg = make_task("cli_bg", None);
 
@@ -751,13 +811,14 @@ fn test_5_cli_wait_and_status_exit_codes_and_readonly_behavior() {
         .unwrap();
     assert_eq!(st_missing.status.code(), Some(21));
 
-    // Check wait exit codes 0, 10, 11, 12, 13, 20, 21
+    // Check wait exit codes 0, 10, 11, 12, 13, 14, 20, 21
     for (tid, expected_code) in [
         (&t_ready, 0),
         (&t_nb, 10),
         (&t_fail, 11),
         (&t_to, 12),
         (&t_can, 13),
+        (&t_infra, 14),
     ] {
         let out = Command::new(orch_bin)
             .args(["wait", tid, "--config"])

@@ -1,3 +1,5 @@
+mod terminal_events;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -6,7 +8,7 @@ use std::{
 };
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -17,8 +19,8 @@ use crate::{
     domain::{
         aggregate_graph_execution_state, Acceptance, Access, CleanupState, DiffSummary,
         ExecutionState, FailureClass, FinalizeAction, FinalizeState, GraphSpec, Receipt,
-        ReceiptError, TaskBrief, TaskDefaults, ValidationError, Worker, RECEIPT_MAX_BYTES,
-        SCHEMA_VERSION,
+        ReceiptError, TaskBrief, TaskDefaults, ValidationError, Worker, WorkerUsage,
+        RECEIPT_MAX_BYTES, SCHEMA_VERSION,
     },
     scheduler::path_mutex::{
         find_overlapping_projection, format_overlap_rule, project_allowed_globs,
@@ -26,9 +28,13 @@ use crate::{
     },
 };
 
+use self::terminal_events::TerminalEventLog;
+
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../../migrations/0002_m2_dag.sql");
 const MIGRATION_0003: &str = include_str!("../../migrations/0003_m2_breaker.sql");
+const MIGRATION_0004: &str = include_str!("../../migrations/0004_phase1_execution.sql");
+const MIGRATION_0005: &str = include_str!("../../migrations/0005_validation_events.sql");
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -105,8 +111,38 @@ pub struct NewLedgerEntry {
     pub failure_class: Option<FailureClass>,
     pub duration_ms: u64,
     pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
+}
+
+impl NewLedgerEntry {
+    pub(crate) fn validation(
+        task_id: &str,
+        repo_id: &str,
+        occurred_at: DateTime<Utc>,
+        duration_ms: u64,
+        outcome: &str,
+        failure_class: Option<FailureClass>,
+    ) -> Self {
+        Self {
+            object_type: "task".to_owned(),
+            object_id: task_id.to_owned(),
+            repo_id: repo_id.to_owned(),
+            occurred_at,
+            channel: "validator".to_owned(),
+            stage: "verify".to_owned(),
+            outcome: outcome.to_owned(),
+            failure_class,
+            duration_ms,
+            input_tokens: None,
+            cached_input_tokens: None,
+            output_tokens: None,
+            reasoning_tokens: None,
+            cost_usd: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -295,7 +331,9 @@ pub struct ChannelLedgerStats {
     pub known_usage_entries: u64,
     pub usage_coverage_ratio: Option<f64>,
     pub total_input_tokens: Option<u64>,
+    pub total_cached_input_tokens: Option<u64>,
     pub total_output_tokens: Option<u64>,
+    pub total_reasoning_tokens: Option<u64>,
     pub input_tokens_sum: Option<u64>,
     pub output_tokens_sum: Option<u64>,
     pub total_cost_usd: Option<f64>,
@@ -338,6 +376,18 @@ pub struct UsageCoverageStats {
     pub total_attempts: u64,
     pub attempts_with_usage: u64,
     pub coverage_ratio: Option<f64>,
+    #[serde(default)]
+    pub attempts_with_complete_token_usage: u64,
+    pub complete_token_coverage_ratio: Option<f64>,
+    #[serde(default)]
+    pub token_fields: BTreeMap<String, TokenFieldCoverage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TokenFieldCoverage {
+    pub attempts_with_value: u64,
+    pub coverage_ratio: Option<f64>,
+    pub total_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -443,6 +493,7 @@ pub enum BreakerPermit {
 pub struct Store {
     conn: Connection,
     readonly: bool,
+    terminal_events: Option<TerminalEventLog>,
 }
 
 impl Store {
@@ -461,6 +512,7 @@ impl Store {
         Ok(Self {
             conn,
             readonly: false,
+            terminal_events: Some(TerminalEventLog::new(path.with_file_name("events.jsonl"))),
         })
     }
 
@@ -475,11 +527,20 @@ impl Store {
         Ok(Self {
             conn,
             readonly: true,
+            terminal_events: None,
         })
     }
 
     pub fn is_readonly(&self) -> bool {
         self.readonly
+    }
+
+    fn flush_terminal_events(&mut self) {
+        if let Some(log) = &mut self.terminal_events {
+            if let Err(err) = log.flush(&mut self.conn) {
+                tracing::warn!(error = %err, "failed to export terminal task events");
+            }
+        }
     }
 
     pub fn sync_repos(&mut self, config: &Config) -> Result<usize, StoreError> {
@@ -689,6 +750,34 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        let snapshot = Self::update_task_execution_state(
+            &tx,
+            task_id,
+            expected_revision,
+            to_state,
+            reason_code,
+            candidate_oid,
+            &now_str,
+        )?;
+        if let Some(entry) = ledger_entry {
+            insert_ledger_entry(&tx, entry)?;
+        }
+        tx.commit()?;
+        if to_state.is_terminal() {
+            self.flush_terminal_events();
+        }
+        Ok(snapshot)
+    }
+
+    fn update_task_execution_state(
+        tx: &rusqlite::Transaction<'_>,
+        task_id: &str,
+        expected_revision: u64,
+        to_state: ExecutionState,
+        reason_code: &str,
+        candidate_oid: Option<&str>,
+        now_str: &str,
+    ) -> Result<TaskSnapshot, StoreError> {
         #[allow(clippy::type_complexity)]
         let row: Option<(
             String,
@@ -778,6 +867,7 @@ impl Store {
         if matches!(
             to_state,
             ExecutionState::Failed
+                | ExecutionState::InfraExhausted
                 | ExecutionState::Canceled
                 | ExecutionState::TimedOut
                 | ExecutionState::Skipped
@@ -805,11 +895,6 @@ impl Store {
         )?;
         let event_seq = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
 
-        if let Some(entry) = ledger_entry {
-            insert_ledger_entry(&tx, entry)?;
-        }
-
-        tx.commit()?;
         Ok(TaskSnapshot {
             id: task_id.to_owned(),
             repo_id,
@@ -917,12 +1002,31 @@ impl Store {
         worker: &str,
         deadline_at: DateTime<Utc>,
     ) -> Result<String, StoreError> {
+        match self.record_worker_attempt(task_id, attempt_no, stage, worker, None, deadline_at)? {
+            Some(attempt_id) => Ok(attempt_id),
+            None => Err(StoreError::InvalidTransition {
+                from: self.get_task(task_id)?.execution_state,
+                to: ExecutionState::Running,
+            }),
+        }
+    }
+
+    pub(crate) fn record_worker_attempt(
+        &mut self,
+        task_id: &str,
+        attempt_no: u32,
+        stage: &str,
+        worker: &str,
+        effort: Option<&str>,
+        deadline_at: DateTime<Utc>,
+    ) -> Result<Option<String>, StoreError> {
         self.ensure_writable()?;
         let attempt_id = format!("att_{}", Uuid::new_v4().simple());
         let now_str = format_utc(Utc::now());
-        self.conn.execute(
-            "INSERT INTO attempts (id, task_id, attempt_no, stage, worker, deadline_at, status, started_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7)",
+        let inserted = self.conn.execute(
+            "INSERT INTO attempts (id, task_id, attempt_no, stage, worker, deadline_at, status, started_at, effort)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8
+             FROM tasks WHERE id = ?2 AND execution_state IN ('queued', 'running', 'verifying', 'reviewing')",
             params![
                 attempt_id,
                 task_id,
@@ -930,10 +1034,11 @@ impl Store {
                 stage,
                 worker,
                 format_utc(deadline_at),
-                now_str
+                now_str,
+                effort,
             ],
         )?;
-        Ok(attempt_id)
+        Ok((inserted == 1).then_some(attempt_id))
     }
 
     pub fn record_ledger_entry(&mut self, entry: &NewLedgerEntry) -> Result<u64, StoreError> {
@@ -980,12 +1085,14 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        recover_interrupted_validations(&tx, now_utc)?;
+
         let mut active_tasks = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT id, repo_id, execution_state, deadline_at
-                 FROM tasks
-                 WHERE execution_state IN ('queued', 'running', 'verifying', 'reviewing')",
+                "SELECT t.id, t.repo_id, t.execution_state, t.deadline_at, g.deadline_at
+                 FROM tasks t LEFT JOIN graphs g ON g.id = t.graph_id
+                 WHERE t.execution_state IN ('queued', 'running', 'verifying', 'reviewing')",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
@@ -993,6 +1100,7 @@ impl Store {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
                 ))
             })?;
             for row in rows {
@@ -1002,37 +1110,48 @@ impl Store {
 
         let mut report = RecoveryReport::default();
 
-        for (task_id, repo_id, state_str, deadline_opt) in active_tasks {
+        for (task_id, repo_id, state_str, deadline_opt, graph_deadline_opt) in active_tasks {
             let state = parse_execution_state(&state_str)?;
             let deadline = deadline_opt
                 .as_deref()
                 .map(|s| parse_utc(s, "tasks.deadline_at"))
                 .transpose()?;
+            let graph_deadline = graph_deadline_opt
+                .as_deref()
+                .map(|s| parse_utc(s, "graphs.deadline_at"))
+                .transpose()?;
 
-            if deadline.is_some_and(|d| d <= now_utc) {
+            let expired_reason = if graph_deadline.is_some_and(|d| d <= now_utc) {
+                Some("graph_deadline_exceeded")
+            } else if deadline.is_some_and(|d| d <= now_utc) {
+                Some("task_deadline_exceeded")
+            } else {
+                None
+            };
+            if let Some(reason) = expired_reason {
                 tx.execute(
                     "UPDATE tasks
                      SET execution_state = 'timed_out',
-                         reason_code = 'task_deadline_exceeded',
+                         reason_code = ?3,
                          revision = revision + 1,
                          updated_at = ?1
                      WHERE id = ?2",
-                    params![now_str, task_id],
+                    params![now_str, task_id, reason],
                 )?;
                 let interrupted_att = tx.execute(
                     "UPDATE attempts
                      SET status = 'interrupted',
                          failure_class = 'timeout',
-                         reason_code = 'task_deadline_exceeded',
+                         reason_code = ?3,
                          ended_at = ?1
                      WHERE task_id = ?2 AND status = 'active'",
-                    params![now_str, task_id],
+                    params![now_str, task_id, reason],
                 )?;
                 report.interrupted_attempts += interrupted_att as u64;
                 tx.execute(
                     "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
-                     VALUES ('task', ?1, 'task_timed_out_on_recovery', '{\"reason\":\"task_deadline_exceeded\"}', ?2)",
-                    params![task_id, now_str],
+                     VALUES ('task', ?1, 'task_timed_out_on_recovery', ?2, ?3)",
+                    params![task_id, serde_json::json!({"reason": reason}).to_string(), now_str],
                 )?;
                 report.timed_out_tasks += 1;
             } else if matches!(
@@ -1041,7 +1160,7 @@ impl Store {
             ) {
                 tx.execute(
                     "UPDATE tasks
-                     SET execution_state = 'needs_brain',
+                     SET execution_state = 'infra_exhausted',
                          reason_code = 'runtime_interrupted',
                          revision = revision + 1,
                          updated_at = ?1
@@ -1074,11 +1193,22 @@ impl Store {
             }
         }
 
+        // A cancellation or graph deadline can make a task terminal before its worker exits.
+        report.interrupted_attempts += tx.execute(
+            "UPDATE attempts
+             SET status = 'interrupted',
+                 failure_class = 'runtime_interrupted',
+                 reason_code = 'runtime_interrupted',
+                 ended_at = ?1
+             WHERE status = 'active'",
+            params![now_str],
+        )? as u64;
+
         tx.execute(
             "DELETE FROM path_reservations
              WHERE task_id IN (
                  SELECT id FROM tasks
-                 WHERE execution_state IN ('queued', 'failed', 'timed_out', 'canceled', 'skipped')
+                 WHERE execution_state IN ('queued', 'failed', 'infra_exhausted', 'timed_out', 'canceled', 'skipped')
                     OR finalize_state IN ('merged', 'discarded')
                     OR (graph_id IS NOT NULL AND graph_id IN (
                         SELECT id FROM graphs WHERE finalize_state IN ('merged', 'discarded')
@@ -1110,6 +1240,18 @@ impl Store {
         )?;
 
         tx.commit()?;
+        self.flush_terminal_events();
+        let active_graphs = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM graphs WHERE execution_state IN ('queued', 'running')")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for graph_id in &active_graphs {
+            self.propagate_skipped_dependents(graph_id)?;
+            self.refresh_graph_state(graph_id)?;
+        }
         Ok(report)
     }
 
@@ -1119,7 +1261,8 @@ impl Store {
         to_utc: DateTime<Utc>,
     ) -> Result<LedgerReport, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT occurred_at, channel, outcome, failure_class, duration_ms, input_tokens, output_tokens, cost_usd
+            "SELECT occurred_at, channel, outcome, failure_class, duration_ms,
+                    input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, cost_usd
              FROM ledger_entries",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1129,12 +1272,11 @@ impl Store {
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, i64>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, Option<i64>>(6)?,
-                r.get::<_, Option<f64>>(7)?,
+                read_ledger_usage(r, 5)?,
             ))
         })?;
 
+        #[derive(Default)]
         struct Accumulator {
             total: u64,
             succeeded: u64,
@@ -1144,27 +1286,18 @@ impl Store {
             durations: Vec<u64>,
             total_duration_ms: u64,
             usage_known_count: u64,
-            input_tokens_sum: Option<u64>,
-            output_tokens_sum: Option<u64>,
-            cost_usd_sum: Option<f64>,
+            usage: WorkerUsage,
         }
 
         let mut per_channel: BTreeMap<String, Accumulator> = BTreeMap::new();
         let mut global_failures: BTreeMap<String, u64> = BTreeMap::new();
         let mut total_entries = 0u64;
-        let mut total_usage_known = 0u64;
+        let mut usage_coverage = UsageCoverageStats::default();
+        let mut field_counts = [0_u64; 4];
+        let mut worker_usage = WorkerUsage::default();
 
         for row in rows {
-            let (
-                occurred_str,
-                channel,
-                outcome,
-                failure_class,
-                duration_ms_raw,
-                input_tokens_raw,
-                output_tokens_raw,
-                cost_usd,
-            ) = row?;
+            let (occurred_str, channel, outcome, failure_class, duration_ms_raw, usage) = row?;
             let occurred = parse_utc(&occurred_str, "ledger_entries.occurred_at")?;
             if occurred < from_utc || occurred > to_utc {
                 continue;
@@ -1172,26 +1305,19 @@ impl Store {
 
             total_entries += 1;
             let duration_ms = u64::try_from(duration_ms_raw).unwrap_or(0);
-            let input_tokens = input_tokens_raw.and_then(|v| u64::try_from(v).ok());
-            let output_tokens = output_tokens_raw.and_then(|v| u64::try_from(v).ok());
-            let has_usage = input_tokens.is_some() || output_tokens.is_some() || cost_usd.is_some();
-            if has_usage {
-                total_usage_known += 1;
+            let has_usage = usage.is_known();
+            if matches!(channel.as_str(), "sol" | "hydrogen") {
+                usage_coverage.total_attempts += 1;
+                usage_coverage.attempts_with_usage += u64::from(has_usage);
+                let tokens = usage.tokens();
+                usage_coverage.attempts_with_complete_token_usage +=
+                    u64::from(tokens.iter().all(Option::is_some));
+                for (count, value) in field_counts.iter_mut().zip(tokens) {
+                    *count += u64::from(value.is_some());
+                }
+                worker_usage.add(&usage);
             }
-
-            let acc = per_channel.entry(channel).or_insert_with(|| Accumulator {
-                total: 0,
-                succeeded: 0,
-                degraded: 0,
-                failed: 0,
-                failure_classes: BTreeMap::new(),
-                durations: Vec::new(),
-                total_duration_ms: 0,
-                usage_known_count: 0,
-                input_tokens_sum: None,
-                output_tokens_sum: None,
-                cost_usd_sum: None,
-            });
+            let acc = per_channel.entry(channel).or_default();
 
             acc.total += 1;
             match outcome.as_str() {
@@ -1208,16 +1334,7 @@ impl Store {
             if has_usage {
                 acc.usage_known_count += 1;
             }
-            if let Some(tok) = input_tokens {
-                acc.input_tokens_sum = Some(acc.input_tokens_sum.unwrap_or(0).saturating_add(tok));
-            }
-            if let Some(tok) = output_tokens {
-                acc.output_tokens_sum =
-                    Some(acc.output_tokens_sum.unwrap_or(0).saturating_add(tok));
-            }
-            if let Some(cost) = cost_usd {
-                acc.cost_usd_sum = Some(acc.cost_usd_sum.unwrap_or(0.0) + cost);
-            }
+            acc.usage.add(&usage);
         }
 
         let by_channel = per_channel
@@ -1252,26 +1369,38 @@ impl Store {
                         usage_known_count: acc.usage_known_count,
                         known_usage_entries: acc.usage_known_count,
                         usage_coverage_ratio,
-                        total_input_tokens: acc.input_tokens_sum,
-                        total_output_tokens: acc.output_tokens_sum,
-                        input_tokens_sum: acc.input_tokens_sum,
-                        output_tokens_sum: acc.output_tokens_sum,
-                        total_cost_usd: acc.cost_usd_sum,
+                        total_input_tokens: acc.usage.input_tokens,
+                        total_cached_input_tokens: acc.usage.cached_input_tokens,
+                        total_output_tokens: acc.usage.output_tokens,
+                        total_reasoning_tokens: acc.usage.reasoning_tokens,
+                        input_tokens_sum: acc.usage.input_tokens,
+                        output_tokens_sum: acc.usage.output_tokens,
+                        total_cost_usd: acc.usage.cost_usd,
                     },
                 )
             })
             .collect();
 
-        let usage_coverage_ratio = if total_entries > 0 {
-            Some(total_usage_known as f64 / total_entries as f64)
-        } else {
-            None
-        };
-        let usage_coverage = UsageCoverageStats {
-            total_attempts: total_entries,
-            attempts_with_usage: total_usage_known,
-            coverage_ratio: usage_coverage_ratio,
-        };
+        let total_attempts = usage_coverage.total_attempts;
+        let ratio = |count| (total_attempts > 0).then(|| count as f64 / total_attempts as f64);
+        let usage_coverage_ratio = ratio(usage_coverage.attempts_with_usage);
+        usage_coverage.coverage_ratio = usage_coverage_ratio;
+        usage_coverage.complete_token_coverage_ratio =
+            ratio(usage_coverage.attempts_with_complete_token_usage);
+        for ((field, count), total) in WorkerUsage::TOKEN_FIELDS
+            .into_iter()
+            .zip(field_counts)
+            .zip(worker_usage.tokens())
+        {
+            usage_coverage.token_fields.insert(
+                field.to_owned(),
+                TokenFieldCoverage {
+                    attempts_with_value: count,
+                    coverage_ratio: ratio(count),
+                    total_tokens: total,
+                },
+            );
+        }
 
         let mut execution_outcomes: BTreeMap<String, u64> = BTreeMap::new();
         let mut quality_repairs = QualityRepairStats::default();
@@ -1586,25 +1715,133 @@ impl Store {
         reason_code: Option<&str>,
         session_id: Option<&str>,
     ) -> Result<(), StoreError> {
+        self.finish_attempt_inner(
+            attempt_id,
+            status,
+            failure_class,
+            reason_code,
+            session_id,
+            None,
+        )
+    }
+
+    pub(crate) fn finish_attempt_with_ledger(
+        &mut self,
+        attempt_id: &str,
+        status: &str,
+        reason_code: &str,
+        session_id: Option<&str>,
+        ledger: &NewLedgerEntry,
+    ) -> Result<(), StoreError> {
+        self.finish_attempt_inner(
+            attempt_id,
+            status,
+            ledger.failure_class,
+            Some(reason_code),
+            session_id,
+            Some(ledger),
+        )
+    }
+
+    pub(crate) fn finish_execute_attempt_and_start_validation(
+        &mut self,
+        attempt_id: &str,
+        expected_revision: u64,
+        candidate_oid: &str,
+        session_id: &str,
+        ledger: &NewLedgerEntry,
+    ) -> Result<Option<TaskSnapshot>, StoreError> {
+        self.ensure_writable()?;
+        let now_str = format_utc(ledger.occurred_at);
+        let task_id = &ledger.object_id;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !finish_active_attempt(
+            &tx,
+            attempt_id,
+            "completed",
+            None,
+            Some("worker_completed"),
+            Some(session_id),
+            &now_str,
+        )? {
+            return Ok(None);
+        }
+        insert_ledger_entry(&tx, ledger)?;
+
+        let snapshot = match Self::update_task_execution_state(
+            &tx,
+            task_id,
+            expected_revision,
+            ExecutionState::Verifying,
+            "verifying_candidate",
+            Some(candidate_oid),
+            &now_str,
+        ) {
+            Ok(snapshot) => {
+                tx.execute(
+                    "UPDATE tasks SET validation_active = 1, validation_started_at = ?2 WHERE id = ?1",
+                    params![
+                        task_id,
+                        ledger.occurred_at.to_rfc3339_opts(SecondsFormat::Millis, true)
+                    ],
+                )?;
+                Some(snapshot)
+            }
+            // Cancellation can win the CAS while the attempt is still active.
+            // Its export still needs the completed attempt's duration and usage.
+            Err(StoreError::CasConflict { .. } | StoreError::InvalidTransition { .. }) => None,
+            Err(err) => return Err(err),
+        };
+        let pending = snapshot.is_none() && has_pending_terminal_event(&tx, task_id)?;
+        tx.commit()?;
+        if pending {
+            self.flush_terminal_events();
+        }
+        Ok(snapshot)
+    }
+
+    fn finish_attempt_inner(
+        &mut self,
+        attempt_id: &str,
+        status: &str,
+        failure_class: Option<FailureClass>,
+        reason_code: Option<&str>,
+        session_id: Option<&str>,
+        ledger: Option<&NewLedgerEntry>,
+    ) -> Result<(), StoreError> {
         self.ensure_writable()?;
         let now_str = format_utc(Utc::now());
-        self.conn.execute(
-            "UPDATE attempts
-             SET status = ?1,
-                 failure_class = ?2,
-                 reason_code = ?3,
-                 session_id = COALESCE(?4, session_id),
-                 ended_at = ?5
-             WHERE id = ?6",
-            params![
-                status,
-                failure_class.map(FailureClass::as_str),
-                reason_code,
-                session_id,
-                now_str,
-                attempt_id
-            ],
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if finish_active_attempt(
+            &tx,
+            attempt_id,
+            status,
+            failure_class,
+            reason_code,
+            session_id,
+            &now_str,
+        )? {
+            if let Some(entry) = ledger {
+                insert_ledger_entry(&tx, entry)?;
+            }
+        }
+        let terminal_event_pending: bool = tx.query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM attempts
+                 JOIN terminal_task_events event ON attempts.task_id = event.task_id
+                 WHERE attempts.id = ?1 AND event.exported = 0
+             )",
+            params![attempt_id],
+            |row| row.get(0),
         )?;
+        tx.commit()?;
+        if terminal_event_pending {
+            self.flush_terminal_events();
+        }
         Ok(())
     }
 
@@ -1796,18 +2033,7 @@ impl Store {
     }
 
     pub fn list_check_runs(&self, task_id: &str) -> Result<BTreeMap<String, String>, StoreError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT check_id, verdict FROM check_runs WHERE task_id = ?1 ORDER BY created_at ASC, rowid ASC",
-        )?;
-        let rows = stmt.query_map(params![task_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        let mut map = BTreeMap::new();
-        for row in rows {
-            let (check_id, verdict) = row?;
-            map.insert(check_id, verdict);
-        }
-        Ok(map)
+        read_check_runs(&self.conn, task_id)
     }
 
     pub fn list_task_artifacts(
@@ -1855,17 +2081,67 @@ impl Store {
         diff: Option<&DiffSummary>,
     ) -> Result<(), StoreError> {
         self.ensure_writable()?;
-        let now_str = format_utc(Utc::now());
-        let payload = serde_json::json!({
-            "acceptance": acceptance,
-            "diff": diff,
-        })
-        .to_string();
-        self.conn.execute(
-            "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
-             VALUES ('task', ?1, 'task_acceptance_recorded', ?2, ?3)",
-            params![task_id, payload, now_str],
+        insert_task_acceptance(
+            &self.conn,
+            task_id,
+            acceptance,
+            diff,
+            &format_utc(Utc::now()),
         )?;
+        Ok(())
+    }
+
+    pub(crate) fn complete_validation(
+        &mut self,
+        task: &TaskRecord,
+        candidate_oid: &str,
+        checks: &BTreeMap<String, String>,
+        acceptance: Acceptance,
+        diff: Option<&DiffSummary>,
+        ledger_entry: &NewLedgerEntry,
+    ) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let now = ledger_entry.occurred_at;
+        let now_str = format_utc(now);
+        let deadline = format_utc(task.deadline_at.unwrap_or(now));
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // The marker release and result writes become visible together at commit.
+        let cleared = tx.execute(
+            "UPDATE tasks SET validation_active = 0, validation_started_at = NULL
+             WHERE id = ?1 AND validation_active = 1",
+            params![task.id],
+        )?;
+        if cleared == 0 {
+            return Ok(());
+        }
+        for (check_id, verdict) in checks {
+            let id = format!("chk_{}", Uuid::new_v4().simple());
+            tx.execute(
+                "INSERT INTO check_runs (id, task_id, candidate_oid, input_digest, check_id, verdict, deadline_at, evidence_artifact_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+                params![
+                    id,
+                    task.id,
+                    candidate_oid,
+                    task.base_oid,
+                    check_id,
+                    verdict,
+                    deadline,
+                    now_str
+                ],
+            )?;
+        }
+
+        insert_task_acceptance(&tx, &task.id, acceptance, diff, &now_str)?;
+        insert_ledger_entry(&tx, ledger_entry)?;
+        let pending = has_pending_terminal_event(&tx, &task.id)?;
+        tx.commit()?;
+        if pending {
+            self.flush_terminal_events();
+        }
         Ok(())
     }
 
@@ -2339,7 +2615,7 @@ impl Store {
                 "UPDATE tasks
                  SET finalize_state = ?1, updated_at = ?2
                  WHERE id = ?3 AND finalize_state = 'pending'
-                   AND execution_state IN ('ready', 'needs_brain', 'failed', 'timed_out', 'canceled', 'skipped')",
+                   AND execution_state IN ('ready', 'needs_brain', 'infra_exhausted', 'failed', 'timed_out', 'canceled', 'skipped')",
                 params![record.phase, now_str, record.task_id],
             )?,
         };
@@ -2601,7 +2877,7 @@ impl Store {
                 "UPDATE graphs
                  SET finalize_state = ?1, updated_at = ?2
                  WHERE id = ?3 AND finalize_state = 'pending'
-                   AND execution_state IN ('ready', 'needs_brain', 'failed', 'timed_out', 'canceled', 'skipped')",
+                   AND execution_state IN ('ready', 'needs_brain', 'infra_exhausted', 'failed', 'timed_out', 'canceled', 'skipped')",
                 params![phase.as_str(), now_str, graph_id],
             )?,
         };
@@ -3559,7 +3835,7 @@ impl Store {
                            SELECT 1 FROM graph_edges ge
                            JOIN tasks up ON up.id = ge.from_task_id
                            WHERE ge.to_task_id = t.id
-                             AND up.execution_state IN ('failed', 'needs_brain', 'timed_out', 'canceled', 'skipped')
+                             AND up.execution_state IN ('failed', 'needs_brain', 'infra_exhausted', 'timed_out', 'canceled', 'skipped')
                        )",
                 )?;
                 let rows = stmt.query_map(params![graph_id], |r| {
@@ -3604,6 +3880,9 @@ impl Store {
         }
 
         tx.commit()?;
+        if !skipped.is_empty() {
+            self.flush_terminal_events();
+        }
         Ok(skipped)
     }
 
@@ -3650,6 +3929,7 @@ impl Store {
                 ExecutionState::Canceled => "graph_canceled",
                 ExecutionState::TimedOut => "graph_timed_out",
                 ExecutionState::NeedsBrain => "node_needs_brain",
+                ExecutionState::InfraExhausted => "node_infra_exhausted",
                 ExecutionState::Failed => "node_failed",
                 ExecutionState::Skipped => "node_skipped",
                 _ => "terminal",
@@ -3789,6 +4069,9 @@ impl Store {
         }
 
         tx.commit()?;
+        if any_canceled {
+            self.flush_terminal_events();
+        }
         let _ = self.refresh_graph_state(graph_id)?;
         let latest = self.get_graph_record(graph_id)?;
         let _ = graph_rev;
@@ -3882,6 +4165,9 @@ impl Store {
 
         tx.commit()?;
 
+        if !expired_graphs.is_empty() {
+            self.flush_terminal_events();
+        }
         for graph_id in expired_graphs {
             let _ = self.refresh_graph_state(&graph_id)?;
         }
@@ -4724,18 +5010,151 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         )?;
         tx.commit()?;
     }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let applied_v4: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 4)",
+        [],
+        |r| r.get(0),
+    )?;
+    if !applied_v4 {
+        tx.execute_batch(MIGRATION_0004)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (4, '0004_phase1_execution', ?1)",
+            params![format_utc(Utc::now())],
+        )?;
+    }
+    tx.commit()?;
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let applied_v5: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 5)",
+        [],
+        |r| r.get(0),
+    )?;
+    if !applied_v5 {
+        tx.execute_batch(MIGRATION_0005)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (5, '0005_validation_events', ?1)",
+            params![format_utc(Utc::now())],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn finish_active_attempt(
+    conn: &Connection,
+    attempt_id: &str,
+    status: &str,
+    failure_class: Option<FailureClass>,
+    reason_code: Option<&str>,
+    session_id: Option<&str>,
+    now_str: &str,
+) -> Result<bool, StoreError> {
+    let finished = conn.execute(
+        "UPDATE attempts
+         SET status = ?1,
+             failure_class = ?2,
+             reason_code = ?3,
+             session_id = COALESCE(?4, session_id),
+             ended_at = ?5
+         WHERE id = ?6 AND status = 'active'",
+        params![
+            status,
+            failure_class.map(FailureClass::as_str),
+            reason_code,
+            session_id,
+            now_str,
+            attempt_id
+        ],
+    )?;
+    Ok(finished == 1)
+}
+
+fn has_pending_terminal_event(conn: &Connection, task_id: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (
+             SELECT 1 FROM terminal_task_events WHERE task_id = ?1 AND exported = 0
+         )",
+        params![task_id],
+        |row| row.get(0),
+    )?)
+}
+
+fn insert_task_acceptance(
+    conn: &Connection,
+    task_id: &str,
+    acceptance: Acceptance,
+    diff: Option<&DiffSummary>,
+    now_str: &str,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO events (object_type, object_id, event_type, payload_json, occurred_at)
+         VALUES ('task', ?1, 'task_acceptance_recorded', ?2, ?3)",
+        params![
+            task_id,
+            serde_json::json!({"acceptance": acceptance, "diff": diff}).to_string(),
+            now_str
+        ],
+    )?;
+    Ok(())
+}
+
+fn recover_interrupted_validations(
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, repo_id, validation_started_at FROM tasks WHERE validation_active = 1",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (task_id, repo_id, started_at) = row?;
+            let started_at = parse_utc(&started_at, "tasks.validation_started_at")?;
+            let duration_ms = u64::try_from((now - started_at).num_milliseconds()).unwrap_or(0);
+            insert_ledger_entry(
+                conn,
+                &NewLedgerEntry::validation(
+                    &task_id,
+                    &repo_id,
+                    now,
+                    duration_ms,
+                    "failed",
+                    Some(FailureClass::RuntimeInterrupted),
+                ),
+            )?;
+        }
+    }
+    conn.execute(
+        "UPDATE tasks SET validation_active = 0, validation_started_at = NULL
+         WHERE validation_active = 1",
+        [],
+    )?;
     Ok(())
 }
 
 fn insert_ledger_entry(conn: &Connection, entry: &NewLedgerEntry) -> Result<u64, StoreError> {
     let duration_ms = i64::try_from(entry.duration_ms).unwrap_or(i64::MAX);
     let input_tokens = entry.input_tokens.and_then(|v| i64::try_from(v).ok());
+    let cached_input_tokens = entry
+        .cached_input_tokens
+        .and_then(|v| i64::try_from(v).ok());
     let output_tokens = entry.output_tokens.and_then(|v| i64::try_from(v).ok());
+    let reasoning_tokens = entry.reasoning_tokens.and_then(|v| i64::try_from(v).ok());
     conn.execute(
         "INSERT INTO ledger_entries (
             object_type, object_id, repo_id, occurred_at, channel, stage, outcome,
-            failure_class, duration_ms, input_tokens, output_tokens, cost_usd
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            failure_class, duration_ms, input_tokens, output_tokens, cost_usd,
+            cached_input_tokens, reasoning_tokens
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             entry.object_type,
             entry.object_id,
@@ -4748,10 +5167,37 @@ fn insert_ledger_entry(conn: &Connection, entry: &NewLedgerEntry) -> Result<u64,
             duration_ms,
             input_tokens,
             output_tokens,
-            entry.cost_usd
+            entry.cost_usd,
+            cached_input_tokens,
+            reasoning_tokens,
         ],
     )?;
     Ok(u64::try_from(conn.last_insert_rowid()).unwrap_or(0))
+}
+
+fn read_ledger_usage(row: &Row<'_>, offset: usize) -> rusqlite::Result<WorkerUsage> {
+    let tokens = |column| {
+        row.get::<_, Option<i64>>(column)
+            .map(|value| value.and_then(|value| u64::try_from(value).ok()))
+    };
+    Ok(WorkerUsage {
+        input_tokens: tokens(offset)?,
+        cached_input_tokens: tokens(offset + 1)?,
+        output_tokens: tokens(offset + 2)?,
+        reasoning_tokens: tokens(offset + 3)?,
+        cost_usd: row.get(offset + 4)?,
+    })
+}
+
+fn read_check_runs(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<BTreeMap<String, String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT check_id, verdict FROM check_runs WHERE task_id = ?1 ORDER BY created_at ASC, rowid ASC",
+    )?;
+    let rows = stmt.query_map(params![task_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 fn hash_request_payload(

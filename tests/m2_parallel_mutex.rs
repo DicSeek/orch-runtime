@@ -117,6 +117,7 @@ fn write_brief_globs(repo_id: &str, objective: &str, allowed_globs: Vec<&str>) -
         checks: vec![],
         upstream_artifacts: BTreeMap::new(),
         attempt_timeout_s: Some(30),
+        effort: None,
         task_deadline_s: Some(120),
         interaction_policy: None,
         second_review: None,

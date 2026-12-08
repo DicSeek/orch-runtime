@@ -77,7 +77,14 @@ pub struct CommandOutput {
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
     pub timed_out: bool,
+    pub timeout_kind: Option<CommandTimeout>,
     pub canceled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandTimeout {
+    Idle,
+    Wall,
 }
 
 impl CommandOutput {
@@ -91,12 +98,14 @@ mod win32 {
     use super::*;
     use std::{
         ffi::OsStr,
+        future::pending,
         mem::{size_of, zeroed},
         os::windows::{
             ffi::OsStrExt,
             io::{FromRawHandle, OwnedHandle, RawHandle},
         },
         ptr,
+        sync::{Arc, Mutex},
         time::Instant,
     };
     use windows_sys::Win32::{
@@ -341,17 +350,19 @@ mod win32 {
         }
     }
 
-    struct SendRawHandle(HANDLE);
-    unsafe impl Send for SendRawHandle {}
-
     struct SpawnedProcess {
-        proc_handle: OwnedHandle,
+        proc_handle: Arc<OwnedHandle>,
         stdin_thread: std::thread::JoinHandle<()>,
         stdout_thread: std::thread::JoinHandle<(Vec<u8>, bool)>,
         stderr_thread: std::thread::JoinHandle<(Vec<u8>, bool)>,
     }
 
-    fn spawn_in_job(spec: &CommandSpec, job: &JobGuard) -> Result<SpawnedProcess, PlatformError> {
+    fn spawn_in_job(
+        spec: &CommandSpec,
+        job: &JobGuard,
+        activity: Option<Arc<Mutex<Instant>>>,
+        observe_stdout: impl FnMut(&[u8]) + Send + 'static,
+    ) -> Result<SpawnedProcess, PlatformError> {
         let program_str = spec.program.to_string_lossy();
         if program_str.trim().is_empty() || program_str.contains('\0') {
             return Err(PlatformError::InvalidArgument(
@@ -475,55 +486,76 @@ mod win32 {
         });
 
         let max_out = spec.max_output_bytes;
-        let stdout_thread =
-            std::thread::spawn(move || read_bounded(fs::File::from(stdout_read.0), max_out));
-        let stderr_thread =
-            std::thread::spawn(move || read_bounded(fs::File::from(stderr_read.0), max_out));
+        let stdout_activity = activity.clone();
+        let stdout_thread = std::thread::spawn(move || {
+            read_bounded(
+                fs::File::from(stdout_read.0),
+                max_out,
+                stdout_activity.as_deref(),
+                observe_stdout,
+            )
+        });
+        let stderr_thread = std::thread::spawn(move || {
+            read_bounded(
+                fs::File::from(stderr_read.0),
+                max_out,
+                activity.as_deref(),
+                |_| {},
+            )
+        });
 
         Ok(SpawnedProcess {
-            proc_handle,
+            proc_handle: Arc::new(proc_handle),
             stdin_thread,
             stdout_thread,
             stderr_thread,
         })
     }
 
-    pub async fn run_command_in_job(
+    pub async fn run_command_with_timeouts_in_job(
         spec: CommandSpec,
-        timeout: Duration,
+        wall_timeout: Duration,
+        idle_timeout: Option<Duration>,
         cancel_token: CancellationToken,
+        observe_stdout: impl FnMut(&[u8]) + Send + 'static,
     ) -> Result<CommandOutput, PlatformError> {
+        let started = Instant::now();
+        let activity = idle_timeout.map(|_| Arc::new(Mutex::new(started)));
         let mut job = JobGuard::create()?;
-        let spawned = spawn_in_job(&spec, &job)?;
+        let spawned = spawn_in_job(&spec, &job, activity.clone(), observe_stdout)?;
 
-        let wait_raw = SendRawHandle(spawned.proc_handle.as_raw());
-        let (wait_tx, mut wait_rx) = tokio::sync::oneshot::channel::<()>();
-        let wait_join = tokio::task::spawn_blocking(move || {
-            let raw = wait_raw;
-            unsafe {
-                WaitForSingleObject(raw.0, INFINITE);
-            }
-            let _ = wait_tx.send(());
+        let process_to_wait = Arc::clone(&spawned.proc_handle);
+        let mut wait_join = tokio::task::spawn_blocking(move || unsafe {
+            WaitForSingleObject(process_to_wait.as_raw(), INFINITE);
         });
 
-        let mut timed_out = false;
+        let mut timeout_kind = None;
         let mut canceled = false;
 
-        tokio::select! {
-            _ = &mut wait_rx => {}
-            _ = tokio::time::sleep(timeout) => {
-                timed_out = true;
-            }
+        let process_exited = tokio::select! {
+            biased;
             _ = cancel_token.cancelled() => {
                 canceled = true;
+                false
             }
-        }
+            _ = tokio::time::sleep(wall_timeout.saturating_sub(started.elapsed())) => {
+                timeout_kind = Some(CommandTimeout::Wall);
+                false
+            }
+            _ = wait_for_idle(idle_timeout.zip(activity.as_deref())) => {
+                timeout_kind = Some(CommandTimeout::Idle);
+                false
+            }
+            _ = &mut wait_join => true,
+        };
 
         // Always close/terminate the Job Object so no lingering grandchild processes survive.
         job.terminate_and_wait();
-        let _ = wait_join.await;
+        if !process_exited {
+            let _ = wait_join.await;
+        }
 
-        let exit_code = if timed_out || canceled {
+        let exit_code = if timeout_kind.is_some() || canceled {
             None
         } else {
             let mut code: u32 = 0;
@@ -545,9 +577,23 @@ mod win32 {
             stderr,
             stdout_truncated,
             stderr_truncated,
-            timed_out,
+            timed_out: timeout_kind.is_some(),
+            timeout_kind,
             canceled,
         })
+    }
+
+    async fn wait_for_idle(idle: Option<(Duration, &Mutex<Instant>)>) {
+        let Some((limit, activity)) = idle else {
+            return pending().await;
+        };
+        loop {
+            let elapsed = activity.lock().expect("command activity lock").elapsed();
+            if elapsed >= limit {
+                return;
+            }
+            tokio::time::sleep(limit - elapsed).await;
+        }
     }
 
     pub fn has_out_of_tree_reparse_point(
@@ -650,7 +696,12 @@ mod win32 {
         Ok((PipeEnd(read_owned), PipeEnd(write_owned)))
     }
 
-    fn read_bounded(mut file: fs::File, max_bytes: usize) -> (Vec<u8>, bool) {
+    fn read_bounded(
+        mut file: fs::File,
+        max_bytes: usize,
+        activity: Option<&Mutex<Instant>>,
+        mut observe: impl FnMut(&[u8]),
+    ) -> (Vec<u8>, bool) {
         let mut out = Vec::new();
         let mut truncated = false;
         let mut buf = [0u8; 8192];
@@ -658,6 +709,10 @@ mod win32 {
             match file.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
+                    if let Some(activity) = activity {
+                        *activity.lock().expect("command activity lock") = Instant::now();
+                    }
+                    observe(&buf[..n]);
                     if out.len() < max_bytes {
                         let take = (max_bytes - out.len()).min(n);
                         out.extend_from_slice(&buf[..take]);
@@ -792,10 +847,12 @@ mod non_win {
         }
     }
 
-    pub async fn run_command_in_job(
+    pub async fn run_command_with_timeouts_in_job(
         _spec: CommandSpec,
-        _timeout: Duration,
+        _wall_timeout: Duration,
+        _idle_timeout: Option<Duration>,
         _cancel_token: CancellationToken,
+        _observe_stdout: impl FnMut(&[u8]) + Send + 'static,
     ) -> Result<CommandOutput, PlatformError> {
         Err(PlatformError::InvalidArgument(
             "run_command_in_job is only implemented on Windows".to_owned(),
@@ -811,7 +868,19 @@ mod non_win {
 }
 
 #[cfg(windows)]
-pub use win32::{has_out_of_tree_reparse_point, run_command_in_job, SingleInstanceGuard};
+pub use win32::{
+    has_out_of_tree_reparse_point, run_command_with_timeouts_in_job, SingleInstanceGuard,
+};
 
 #[cfg(not(windows))]
-pub use non_win::{has_out_of_tree_reparse_point, run_command_in_job, SingleInstanceGuard};
+pub use non_win::{
+    has_out_of_tree_reparse_point, run_command_with_timeouts_in_job, SingleInstanceGuard,
+};
+
+pub async fn run_command_in_job(
+    spec: CommandSpec,
+    timeout: Duration,
+    cancel_token: CancellationToken,
+) -> Result<CommandOutput, PlatformError> {
+    run_command_with_timeouts_in_job(spec, timeout, None, cancel_token, |_| {}).await
+}

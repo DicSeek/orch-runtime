@@ -23,10 +23,38 @@ fn parses_valid_config_with_defaults() {
     assert_eq!(cfg.workers.sol.provider, "openai");
     assert_eq!(cfg.workers.sol.allowed_providers, vec!["openai"]);
     assert_eq!(cfg.workers.sol.allowed_models, vec![SOL_MODEL]);
-    assert_eq!(cfg.workers.sol.reasoning_effort, "xhigh");
+    assert_eq!(cfg.workers.sol.effort_for(None), "high");
+    assert_eq!(cfg.workers.sol.effort_for(Some(Effort::Xhigh)), "xhigh");
+    assert_eq!(cfg.runtime.idle_timeout_s, 180);
+    assert_eq!(cfg.runtime.wall_timeout_s, 900);
+    assert_eq!(cfg.runtime.timeout_resume_limit, 1);
     assert_eq!(cfg.runtime.quality_repair_limit, 2);
     assert_eq!(cfg.runtime.sol_max_parallel, 5);
     assert!(cfg.workers.hydrogen.gemlatch_bin.is_none());
+}
+
+#[test]
+fn validates_worker_timeouts_independently_from_task_deadline() {
+    let with_runtime = |fields: &str| {
+        base_valid_toml().replace(
+            "[workers.hydrogen]",
+            &format!("[runtime]\n{fields}\n\n[workers.hydrogen]"),
+        )
+    };
+    assert!(Config::parse(&with_runtime(
+        "task_deadline_s = 10\ntimeout_resume_limit = 0"
+    ))
+    .is_ok());
+    for invalid in [
+        "idle_timeout_s = 0",
+        "wall_timeout_s = 0",
+        "timeout_resume_limit = 2",
+    ] {
+        assert!(matches!(
+            Config::parse(&with_runtime(invalid)),
+            Err(ConfigError::Validation(_))
+        ));
+    }
 }
 
 #[test]

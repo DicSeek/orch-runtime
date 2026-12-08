@@ -1,10 +1,14 @@
 pub mod parser;
+mod session;
 
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
+
+use chrono::Local;
 
 use crate::{
     artifacts::publish_artifact,
@@ -13,12 +17,12 @@ use crate::{
     executors::{
         build_command_spec, resolve_executable, sanitize_and_bound, MAX_SANITIZED_ARTIFACT_BYTES,
     },
-    platform::run_command_in_job,
+    platform::{run_command_with_timeouts_in_job, CommandTimeout},
     scheduler::{AttemptOutcome, AttemptRequest},
     store::Store,
 };
 
-use self::parser::{parse_codex_output, CodexParseResult};
+use self::parser::{CodexOutputParser, CodexParseResult};
 
 pub struct CodexExecutor {
     store: Arc<Mutex<Store>>,
@@ -37,6 +41,7 @@ impl CodexExecutor {
                 failure_class: FailureClass::ConfigOrModelError,
                 detail: err.to_string(),
                 retry_after_s: None,
+                usage: None,
             };
         }
 
@@ -45,6 +50,7 @@ impl CodexExecutor {
                 failure_class: FailureClass::ConfigOrModelError,
                 detail: format!("codex_bin not found: {}", sol.codex_bin.display()),
                 retry_after_s: None,
+                usage: None,
             };
         };
 
@@ -65,6 +71,7 @@ impl CodexExecutor {
                 failure_class: FailureClass::ExecutionError,
                 detail: format!("failed to prepare artifact dir: {err}"),
                 retry_after_s: None,
+                usage: None,
             };
         }
         let last_msg_path =
@@ -77,6 +84,7 @@ impl CodexExecutor {
                     failure_class: fc,
                     detail,
                     retry_after_s: None,
+                    usage: None,
                 };
             }
         };
@@ -84,25 +92,37 @@ impl CodexExecutor {
         let mut spec = build_command_spec(&codex_bin, &args, &worktree);
         spec.stdin_bytes = Some(build_codex_stdin(&req));
 
-        let output = match run_command_in_job(spec, req.timeout, req.cancel.clone()).await {
+        let parser = Arc::new(Mutex::new(CodexOutputParser::default()));
+        let reader_parser = Arc::clone(&parser);
+        let started = Local::now();
+        let runtime = &self.config.runtime;
+        let output = match run_command_with_timeouts_in_job(
+            spec,
+            req.timeout.min(Duration::from_secs(runtime.wall_timeout_s)),
+            Some(Duration::from_secs(runtime.idle_timeout_s)),
+            req.cancel.clone(),
+            move |chunk| {
+                reader_parser
+                    .lock()
+                    .expect("codex JSONL parser lock")
+                    .push(chunk)
+            },
+        )
+        .await
+        {
             Ok(out) => out,
             Err(err) => {
                 return AttemptOutcome::ChannelFault {
                     failure_class: FailureClass::ExecutionError,
                     detail: format!("failed to spawn codex: {err}"),
                     retry_after_s: None,
+                    usage: None,
                 };
             }
         };
 
-        if output.canceled {
-            return AttemptOutcome::Canceled;
-        }
-        if output.timed_out {
-            return AttemptOutcome::TimedOut;
-        }
+        let parser = std::mem::take(&mut *parser.lock().expect("codex JSONL parser lock"));
 
-        let last_msg_from_file = fs::read_to_string(&last_msg_path).ok();
         let combined_log = format!(
             "=== STDOUT ===\n{}\n=== STDERR ===\n{}\n",
             String::from_utf8_lossy(&output.stdout),
@@ -127,12 +147,50 @@ impl CodexExecutor {
             );
         }
 
-        match parse_codex_output(
+        if output.canceled || output.timeout_kind.is_some() {
+            let (reported_session, usage) = parser.partial();
+            let session_id = req
+                .resume_session_id
+                .or_else(|| reported_session.filter(|id| is_valid_session_id(id)));
+            if output.canceled {
+                return AttemptOutcome::Canceled { session_id, usage };
+            }
+            let session_id = session_id.or_else(|| {
+                (output.timeout_kind == Some(CommandTimeout::Wall)
+                    && self.config.runtime.timeout_resume_limit > 0
+                    && req.task.brief.access == Access::Write
+                    && req.worktree_path.is_some())
+                .then(|| session::find_recent_session(&worktree, started))
+                .flatten()
+            });
+            return AttemptOutcome::TimedOut {
+                kind: output.timeout_kind,
+                session_id,
+                usage,
+            };
+        }
+
+        let last_msg_from_file = fs::read_to_string(&last_msg_path).ok();
+        match parser.finish(
             &output.stdout,
             &output.stderr,
             output.exit_code,
             last_msg_from_file.as_deref(),
         ) {
+            CodexParseResult::Ok(parsed)
+                if !is_valid_session_id(&parsed.session_id)
+                    || req
+                        .resume_session_id
+                        .as_ref()
+                        .is_some_and(|id| id != &parsed.session_id) =>
+            {
+                AttemptOutcome::ChannelFault {
+                    failure_class: FailureClass::ParseError,
+                    detail: "codex reported an unexpected session ID".to_owned(),
+                    retry_after_s: None,
+                    usage: parsed.usage,
+                }
+            }
             CodexParseResult::Ok(parsed) => AttemptOutcome::Completed {
                 session_id: parsed.session_id,
                 candidate_oid: None,
@@ -144,10 +202,12 @@ impl CodexExecutor {
                 failure_class,
                 detail,
                 retry_after_s,
+                usage,
             } => AttemptOutcome::ChannelFault {
                 failure_class,
                 detail: sanitize_and_bound(&detail, &self.config, 2048),
                 retry_after_s,
+                usage,
             },
         }
     }
@@ -164,18 +224,16 @@ pub fn build_codex_args(
         return Err((FailureClass::ConfigOrModelError, err.to_string()));
     }
 
-    if !is_valid_cli_token(&sol.reasoning_effort, 128) {
+    let effort = sol.effort_for(req.task.brief.effort);
+    if !is_valid_cli_token(effort, 128) {
         return Err((
             FailureClass::ConfigOrModelError,
-            format!(
-                "reasoning_effort {} contains invalid characters",
-                sol.reasoning_effort
-            ),
+            "reasoning_effort contains invalid characters".to_owned(),
         ));
     }
 
     let provider_cfg = format!("model_provider={}", sol.provider);
-    let effort_cfg = format!("model_reasoning_effort={}", sol.reasoning_effort);
+    let effort_cfg = format!("model_reasoning_effort={effort}");
     let last_msg_str = last_msg_path.to_string_lossy().into_owned();
 
     let sandbox = if req.read_only_diagnosis || req.task.brief.access == Access::Read {
@@ -185,10 +243,10 @@ pub fn build_codex_args(
     };
 
     if let Some(sid) = &req.resume_session_id {
-        if !is_valid_cli_token(sid, 128) {
+        if !is_valid_session_id(sid) {
             return Err((
                 FailureClass::ExecutionError,
-                format!("invalid resume_session_id: {sid}"),
+                "invalid resume session ID".to_owned(),
             ));
         }
         let sandbox_cfg = format!("sandbox_mode={sandbox}");
@@ -234,6 +292,18 @@ pub fn build_codex_args(
 
 pub fn build_codex_stdin(req: &AttemptRequest) -> Vec<u8> {
     if req.resume_session_id.is_some() {
+        if req.timeout_resume {
+            let mut message = format!(
+                "The previous Codex attempt reached its wall timeout. Continue the original task from the current worktree and session state. Inspect existing changes before continuing and follow the original path and approval constraints.\n\nObjective:\n{}\n",
+                req.task.brief.objective
+            );
+            if let Some(feedback) = &req.repair_feedback {
+                message.push_str(&format!(
+                    "\nThe interrupted attempt was addressing this acceptance feedback:\n{feedback}\n"
+                ));
+            }
+            return message.into_bytes();
+        }
         let feedback = req
             .repair_feedback
             .as_deref()
@@ -283,6 +353,10 @@ pub fn build_codex_stdin(req: &AttemptRequest) -> Vec<u8> {
         }
     }
     body.into_bytes()
+}
+
+fn is_valid_session_id(id: &str) -> bool {
+    !id.starts_with('-') && is_valid_cli_token(id, 128)
 }
 
 fn is_valid_cli_token(val: &str, max_len: usize) -> bool {

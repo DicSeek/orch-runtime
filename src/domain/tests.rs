@@ -28,6 +28,39 @@ fn task_brief_denies_unknown_fields_and_validates_paths() {
 }
 
 #[test]
+fn task_brief_effort_accepts_only_the_three_wire_values() {
+    let mut input = serde_json::json!({
+        "schema_version": 1,
+        "repo_id": "orch-pilot",
+        "kind": "fix",
+        "access": "write",
+        "objective": "fix"
+    });
+    let brief: TaskBrief = serde_json::from_value(input.clone()).unwrap();
+    assert_eq!(brief.effort, None);
+    assert!(serde_json::to_value(&brief)
+        .unwrap()
+        .get("effort")
+        .is_none());
+    for effort in [Effort::Medium, Effort::High, Effort::Xhigh] {
+        input["effort"] = serde_json::json!(effort.as_str());
+        let brief: TaskBrief = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(brief.effort, Some(effort));
+        assert_eq!(
+            serde_json::to_value(&brief).unwrap()["effort"],
+            input["effort"]
+        );
+    }
+    for invalid in serde_json::json!(["low", "HIGH", " high", "", 3, null])
+        .as_array()
+        .unwrap()
+    {
+        input["effort"] = invalid.clone();
+        assert!(serde_json::from_value::<TaskBrief>(input.clone()).is_err());
+    }
+}
+
+#[test]
 fn task_brief_rejects_dot_and_dotdot_path_segments() {
     for bad in [
         "../secret.txt",
@@ -47,6 +80,7 @@ fn task_brief_rejects_dot_and_dotdot_path_segments() {
             checks: vec![],
             upstream_artifacts: BTreeMap::new(),
             attempt_timeout_s: None,
+            effort: None,
             task_deadline_s: None,
             interaction_policy: None,
             second_review: None,
@@ -82,6 +116,12 @@ fn execution_and_finalize_state_transitions() {
     assert!(can_transition_execution(Reviewing, Ready));
     assert!(!can_transition_execution(Ready, Running));
     assert!(!can_transition_execution(Queued, Ready));
+    assert!(can_transition_execution(Running, InfraExhausted));
+    assert!(!can_transition_execution(InfraExhausted, NeedsBrain));
+    assert_eq!(
+        aggregate_graph_execution_state([InfraExhausted, Skipped]),
+        InfraExhausted
+    );
 
     assert!(can_transition_finalize(
         FinalizeState::Pending,
@@ -96,7 +136,12 @@ fn execution_and_finalize_state_transitions() {
     assert!(can_transition_finalize(
         FinalizeState::Pending,
         FinalizeState::Discarding,
-        Failed
+        InfraExhausted
+    ));
+    assert!(!can_transition_finalize(
+        FinalizeState::Pending,
+        FinalizeState::Merging,
+        InfraExhausted
     ));
 }
 

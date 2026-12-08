@@ -48,6 +48,7 @@ fn sample_brief(repo_id: &str, objective: &str) -> TaskBrief {
         checks: vec!["rust_fmt".to_owned()],
         upstream_artifacts: BTreeMap::new(),
         attempt_timeout_s: None,
+        effort: None,
         task_deadline_s: None,
         interaction_policy: None,
         second_review: None,
@@ -288,12 +289,64 @@ fn recover_on_startup_handles_expired_interrupted_and_queued_tasks() {
         )
         .unwrap();
 
+    let canceled_id = store
+        .enqueue_task_idempotent(
+            "dispatch",
+            "req_cancel",
+            &sample_brief("orch-pilot", "canceled during execution"),
+            "base4",
+            TaskDefaults::default(),
+        )
+        .unwrap()
+        .receipt
+        .id;
+    let canceled_rev = store
+        .transition_execution_state(
+            &canceled_id,
+            0,
+            ExecutionState::Running,
+            "started",
+            None,
+            None,
+        )
+        .unwrap()
+        .revision;
+    let canceled_attempt = store
+        .record_active_attempt(
+            &canceled_id,
+            1,
+            "execute",
+            "sol",
+            Utc::now() + Duration::minutes(10),
+        )
+        .unwrap();
+    store
+        .transition_execution_state(
+            &canceled_id,
+            canceled_rev,
+            ExecutionState::Canceled,
+            "user_canceled",
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(!db_path.with_file_name("events.jsonl").exists());
+    assert!(matches!(
+        store.record_active_attempt(&canceled_id, 2, "execute", "sol", Utc::now()),
+        Err(StoreError::InvalidTransition {
+            from: ExecutionState::Canceled,
+            ..
+        })
+    ));
+
+    drop(store);
+    let mut store = Store::open(&db_path).unwrap();
     let recovery = store
         .recover_on_startup(Utc::now() + Duration::seconds(20))
         .unwrap();
     assert_eq!(recovery.timed_out_tasks, 1);
     assert_eq!(recovery.interrupted_tasks, 1);
-    assert_eq!(recovery.interrupted_attempts, 1);
+    assert_eq!(recovery.interrupted_attempts, 2);
     assert_eq!(recovery.retained_queued_tasks, 1);
 
     assert_eq!(
@@ -301,14 +354,375 @@ fn recover_on_startup_handles_expired_interrupted_and_queued_tasks() {
         ExecutionState::TimedOut
     );
     let interrupted_snap = store.get_task(&running_task.receipt.id).unwrap();
-    assert_eq!(interrupted_snap.execution_state, ExecutionState::NeedsBrain);
+    assert_eq!(
+        interrupted_snap.execution_state,
+        ExecutionState::InfraExhausted
+    );
     assert_eq!(interrupted_snap.reason_code, "runtime_interrupted");
+    let status: String = store
+        .conn
+        .query_row(
+            "SELECT status FROM attempts WHERE id = ?1",
+            [&canceled_attempt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "interrupted");
+    let log = fs::read_to_string(db_path.with_file_name("events.jsonl")).unwrap();
+    let events: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let canceled_events: Vec<_> = events
+        .iter()
+        .filter(|event| event["task_id"] == canceled_id)
+        .collect();
+    assert_eq!(canceled_events.len(), 1);
+    assert_eq!(canceled_events[0]["outcome"], "canceled");
     assert_eq!(
         store
             .get_task(&queued_task.receipt.id)
             .unwrap()
             .execution_state,
         ExecutionState::Queued
+    );
+}
+
+fn running_execute_attempt(
+    store: &mut Store,
+    request_id: &str,
+    finished_at: DateTime<Utc>,
+) -> (TaskSnapshot, String, NewLedgerEntry) {
+    let task_id = store
+        .enqueue_task_idempotent(
+            "dispatch",
+            request_id,
+            &sample_brief("orch-pilot", "validate worker changes"),
+            "base",
+            TaskDefaults::default(),
+        )
+        .unwrap()
+        .receipt
+        .id;
+    let running = store
+        .transition_execution_state(
+            &task_id,
+            0,
+            ExecutionState::Running,
+            "worker_started",
+            None,
+            None,
+        )
+        .unwrap();
+    let attempt_id = store
+        .record_active_attempt(
+            &task_id,
+            1,
+            "execute",
+            "sol",
+            finished_at + Duration::minutes(1),
+        )
+        .unwrap();
+    let ledger = NewLedgerEntry {
+        object_type: "task".to_owned(),
+        object_id: task_id,
+        repo_id: "orch-pilot".to_owned(),
+        occurred_at: finished_at,
+        channel: "sol".to_owned(),
+        stage: "execute".to_owned(),
+        outcome: "success".to_owned(),
+        failure_class: None,
+        duration_ms: 31,
+        input_tokens: Some(19),
+        cached_input_tokens: None,
+        output_tokens: Some(7),
+        reasoning_tokens: None,
+        cost_usd: None,
+    };
+    (running, attempt_id, ledger)
+}
+
+#[test]
+fn worker_completion_rolls_back_if_the_validation_hold_fails() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("orch.sqlite3")).unwrap();
+    store.sync_repos(&test_config(dir.path())).unwrap();
+    let (running, attempt_id, ledger) = running_execute_attempt(&mut store, "rollback", Utc::now());
+    store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER reject_validation_start BEFORE UPDATE OF validation_active ON tasks
+         WHEN NEW.validation_active = 1
+         BEGIN SELECT RAISE(ABORT, 'test validation start failure'); END;",
+        )
+        .unwrap();
+    let result = store.finish_execute_attempt_and_start_validation(
+        &attempt_id,
+        running.revision,
+        "candidate",
+        "session",
+        &ledger,
+    );
+    assert!(matches!(result, Err(StoreError::Sqlite(_))));
+    assert_eq!(store.get_task(&running.id).unwrap(), running);
+    let entries: u64 = store
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM ledger_entries WHERE object_id = ?1",
+            [&running.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(entries, 0);
+
+    store
+        .conn
+        .execute_batch("DROP TRIGGER reject_validation_start")
+        .unwrap();
+    store
+        .transition_execution_state(
+            &running.id,
+            running.revision,
+            ExecutionState::Canceled,
+            "user_canceled",
+            None,
+            None,
+        )
+        .unwrap();
+    let log_path = dir.path().join("events.jsonl");
+    assert!(
+        !log_path.exists(),
+        "the attempt remains active after rollback"
+    );
+    assert!(store
+        .finish_execute_attempt_and_start_validation(
+            &attempt_id,
+            running.revision,
+            "candidate",
+            "session",
+            &ledger,
+        )
+        .unwrap()
+        .is_none());
+    let event: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(log_path).unwrap()).unwrap();
+    assert_eq!(event["task_id"], running.id);
+    assert_eq!(event["outcome"], "canceled");
+    assert_eq!(event["duration_ms"], 31);
+    assert_eq!(event["usage"]["input_tokens"], 19);
+}
+
+#[test]
+fn startup_recovery_exports_orphaned_validation_duration_once() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("orch.sqlite3");
+    let log_path = dir.path().join("events.jsonl");
+    let mut store = Store::open(&db_path).unwrap();
+    store.sync_repos(&test_config(dir.path())).unwrap();
+    let validation_started =
+        parse_utc(&format_utc(Utc::now()), "test time").unwrap() - Duration::seconds(10);
+    let (running, attempt, ledger) =
+        running_execute_attempt(&mut store, "active_validator", validation_started);
+    store
+        .finish_execute_attempt_and_start_validation(
+            &attempt,
+            running.revision,
+            "candidate",
+            "session",
+            &ledger,
+        )
+        .unwrap()
+        .unwrap();
+    let (canceled, attempt, ledger) =
+        running_execute_attempt(&mut store, "terminal_validator", validation_started);
+    let verifying = store
+        .finish_execute_attempt_and_start_validation(
+            &attempt,
+            canceled.revision,
+            "candidate",
+            "session",
+            &ledger,
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .transition_execution_state(
+            &canceled.id,
+            verifying.revision,
+            ExecutionState::Canceled,
+            "user_canceled",
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(!log_path.exists());
+    drop(store);
+
+    let mut store = Store::open(&db_path).unwrap();
+    let recovery_now = validation_started + Duration::milliseconds(12_500);
+    let report = store.recover_on_startup(recovery_now).unwrap();
+    assert_eq!(report.interrupted_tasks, 1);
+    assert_eq!(report.interrupted_attempts, 0);
+    store.recover_on_startup(recovery_now).unwrap();
+    let active: u64 = store.conn.query_row(
+        "SELECT COUNT(*) FROM tasks WHERE validation_active != 0 OR validation_started_at IS NOT NULL",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert_eq!(active, 0);
+    let report = store
+        .ledger_report(validation_started, recovery_now)
+        .unwrap();
+    let validator = &report.by_channel["validator"];
+    assert_eq!(validator.total, 2);
+    assert_eq!(validator.total_duration_ms, 25_000);
+    assert_eq!(validator.failure_classes["runtime_interrupted"], 2);
+    assert_eq!(validator.usage_known_count, 0);
+
+    let log = fs::read_to_string(log_path).unwrap();
+    let events: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2);
+    for (task_id, outcome) in [(&running.id, "infra_exhausted"), (&canceled.id, "canceled")] {
+        let event = events
+            .iter()
+            .find(|event| event["task_id"].as_str() == Some(task_id))
+            .unwrap();
+        assert_eq!(event["outcome"], outcome);
+        assert_eq!(event["duration_ms"], 12_531);
+        assert_eq!(event["checks"], serde_json::json!({}));
+        assert_eq!(
+            event["usage"],
+            serde_json::json!({
+                "input_tokens": 19, "cached_input_tokens": null,
+                "output_tokens": 7, "reasoning_tokens": null
+            })
+        );
+    }
+}
+
+#[test]
+fn phase1_migration_preserves_existing_usage_and_reconciles_terminal_events() {
+    use std::io::Write;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("orch.sqlite3");
+    let events_path = dir.path().join("events.jsonl");
+    let now = Utc::now();
+    let now_str = format_utc(now);
+    let brief = sample_brief("orch-pilot", "private objective for migration fixture");
+
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(MIGRATION_0001).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    conn.execute_batch(MIGRATION_0002).unwrap();
+    conn.execute_batch(MIGRATION_0003).unwrap();
+    conn.execute(
+        "INSERT INTO schema_migrations VALUES
+         (1, '0001_init', ?1), (2, '0002_m2_dag', ?1), (3, '0003_m2_breaker', ?1)",
+        params![now_str],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO repos VALUES ('orch-pilot', 'repo', 'refs/heads/orch/integration', 1, '{}', ?1)",
+        params![now_str],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO tasks (
+             id, repo_id, brief_json, base_oid, execution_state, finalize_state, reason_code, created_at, updated_at
+         ) VALUES ('t_legacy', 'orch-pilot', ?1, 'base', 'ready', 'pending', 'checks_passed', ?2, ?2)",
+        params![serde_json::to_string(&brief).unwrap(), now_str],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO ledger_entries (
+             object_type, object_id, repo_id, occurred_at, channel, stage, outcome,
+             duration_ms, input_tokens, output_tokens
+         ) VALUES ('task', 't_legacy', 'orch-pilot', ?1, 'sol', 'execute', 'success', 15, 11, 7)",
+        params![now_str],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut store = Store::open(&db_path).unwrap();
+    let legacy = store.get_task_record("t_legacy").unwrap();
+    assert_eq!(legacy.brief.effort, None);
+    let report = store
+        .ledger_report(now - Duration::minutes(1), now + Duration::minutes(1))
+        .unwrap();
+    assert_eq!(report.by_channel["sol"].total_input_tokens, Some(11));
+    assert_eq!(report.by_channel["sol"].total_cached_input_tokens, None);
+    assert_eq!(report.by_channel["sol"].total_reasoning_tokens, None);
+    assert_eq!(
+        report.usage_coverage.complete_token_coverage_ratio,
+        Some(0.0)
+    );
+
+    store.recover_on_startup(now).unwrap();
+    let legacy_log = fs::read_to_string(&events_path).unwrap();
+    let event: serde_json::Value = serde_json::from_str(&legacy_log).unwrap();
+    assert_eq!(event["duration_ms"], 15);
+    assert_eq!(
+        event["usage"],
+        serde_json::json!({
+            "input_tokens": 11, "cached_input_tokens": null,
+            "output_tokens": 7, "reasoning_tokens": null
+        })
+    );
+    let next = store
+        .enqueue_task_idempotent(
+            "dispatch",
+            "new_task",
+            &brief,
+            "base",
+            TaskDefaults::default(),
+        )
+        .unwrap()
+        .receipt
+        .id;
+
+    // Simulate a crash after the first line was flushed and partway through the next append.
+    store
+        .conn
+        .execute_batch("UPDATE terminal_task_events SET exported = 0")
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE tasks SET execution_state = 'canceled' WHERE id = ?1",
+            params![next],
+        )
+        .unwrap();
+    drop(store);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&events_path)
+        .unwrap()
+        .write_all(b"{\"task_id\":")
+        .unwrap();
+
+    let mut store = Store::open(&db_path).unwrap();
+    store.recover_on_startup(now).unwrap();
+    store.recover_on_startup(now).unwrap();
+    let log = fs::read_to_string(&events_path).unwrap();
+    assert!(log.starts_with(&legacy_log));
+    assert!(!log.contains("private objective"));
+    let events: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["task_id"], next);
+    assert_eq!(events[1]["outcome"], "canceled");
+    assert_eq!(
+        events[1]["usage"],
+        serde_json::json!({
+            "input_tokens": null, "cached_input_tokens": null, "output_tokens": null,
+            "reasoning_tokens": null
+        })
     );
 }
 
@@ -331,7 +745,9 @@ fn ledger_report_aggregates_and_preserves_none_for_missing_usage() {
             failure_class: None,
             duration_ms: 1200,
             input_tokens: Some(100),
+            cached_input_tokens: None,
             output_tokens: Some(50),
+            reasoning_tokens: None,
             cost_usd: Some(0.02),
         })
         .unwrap();
@@ -348,7 +764,9 @@ fn ledger_report_aggregates_and_preserves_none_for_missing_usage() {
             failure_class: Some(FailureClass::Timeout),
             duration_ms: 3000,
             input_tokens: None,
+            cached_input_tokens: None,
             output_tokens: None,
+            reasoning_tokens: None,
             cost_usd: None,
         })
         .unwrap();

@@ -2,10 +2,10 @@
 
 [![CI](https://github.com/DicSeek/orch-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/DicSeek/orch-runtime/actions/workflows/ci.yml)
 
-> **v0.1.0 早期预览版 / Experimental**：目前仅支持 **Windows 10/11**，面向**受信本地开发环境**。**Hydrogen (GemLatch)** 为可选通道，单配 **Sol (Codex CLI)** 即可独立运行；异构二审与跨通道降级需要另一通道可用。
+> **v0.1.0 早期预览版 / Experimental**：目前仅支持 **Windows 10/11**，面向**受信本地开发环境**。**Sol (Codex CLI)** 执行写任务，**Hydrogen (GemLatch)** 执行只读任务与异构二审。
 
 > 面向 **Antigravity** 及任意 **MCP（Model Context Protocol）** 客户端的 **Rust 单二进制多 Agent 本地确定性编排运行时**。  
-> 以 `orch.exe` + **SQLite (WAL)** + **git worktree** + **Win32 Job Object** 承担派单、DAG 调度、隔离执行、自动质量修复、异构二审、熔断降级与原子合并，让主大脑专注规划与拍板。
+> 以 `orch.exe` + **SQLite (WAL)** + **git worktree** + **Win32 Job Object** 承担派单、DAG 调度、隔离执行、自动质量修复、异构二审、通道熔断与原子合并，让主大脑专注规划与拍板。
 
 [![Rust](https://img.shields.io/badge/rust-2021-orange.svg)](https://www.rust-lang.org/)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
@@ -30,10 +30,10 @@
 - **DAG 拓扑调度与分支继承**：支持 `dispatch_graph` 依赖编排、`base_from` 代码分支继承、`review_of` 显式异构审阅节点，以及异常分支自动 `skipped` 传播。
 - **产物 SHA-256 校验与读租约**：上游产出通过 `{{node_id.report_path}}` / `{{node_id.diff_path}}` 占位符注入下游只读路径，发布前校验 SHA-256 与字节长度，并维护读租约引用计数，防止过早清理 worktree。
 - **Sol 最多 5 并发 + Glob 路径互斥**：按仓库将 `allowed_globs` 投影为路径前缀做静态互斥检查，支持 `serialize`（排队串行）与 `reject`（冲突拒单）策略。
-- **自动质量打回与异构二审**：机验失败自动附带失败证据沿用原 `session_id` 修复（上限 2 次）；通过机验后依据 `key_only | always | off` 策略触发异构二审（Sol 写 → Hydrogen 审，Hydrogen 写 → Sol 审）。
+- **自动质量打回与异构二审**：机验失败可附带失败证据沿用原 `session_id` 修复（上限 2 次）。Sol 写任务通过机验后，依据 `key_only | always | off` 策略触发 Hydrogen 只读二审。
 - **SQLite 持久化熔断器与单半开探测**：按 `(channel, provider, model)` 持久化 `closed -> open -> half_open -> closed` 状态（402 断供冷却、429 `Retry-After` 限流冷却、连续 3 次瞬态故障冷却），半开期仅放行单次探测。
 - **Win32 Job Object 进程树强回收**：每次子进程尝试绑定独立 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），确保取消、超时或服务退出时子孙进程树与文件句柄完整回收，安全释放 worktree。
-- **UTC 账本与幂等恢复**：所有变更型 MCP 工具强制 `request_id` 幂等；`ledger_report` 按 UTC 时间范围聚合耗时、失败分类、降级率与 Token/费用统计；启动时自动对未完成尝试与 Git 引用做对账恢复。
+- **UTC 账本与幂等恢复**：所有变更型 MCP 工具强制 `request_id` 幂等。`ledger_report` 按 UTC 时间范围统计耗时、终态、失败分类和 Token 覆盖率。启动时对未完成尝试、终态事件与 Git 引用做对账恢复。
 
 ---
 
@@ -89,8 +89,8 @@ Copy-Item orch.example.toml orch.toml
 ```
 
 编辑 `orch.toml` 中的关键字段：
-- `[workers.sol]`：配置 `provider`、`model`、`allowed_providers`、`allowed_models` 与 `credential_env`（环境变量名）。省略 `codex_bin` 时，Windows 会自动探测 `%APPDATA%\npm\codex.cmd` 与 `PATH`。
-- `[workers.hydrogen]`：配置 `gateway_endpoint_env`（环境变量名）与可选 `gemlatch_bin`。仅启用 Sol 时仍需保留该配置节和环境变量名，可省略 `gemlatch_bin`，无需设置实际网关环境变量；将 `[runtime].second_review` 设为 `"off"` 可关闭自动异构二审，派单时选择 Sol。
+- `[workers.sol]`：配置 `provider`、`model`、`allowed_providers`、`allowed_models` 与 `credential_env`（环境变量名）。`reasoning_effort` 默认为 `high`。省略 `codex_bin` 时，Windows 会自动探测 `%APPDATA%\npm\codex.cmd` 与 `PATH`。
+- `[workers.hydrogen]`：配置 `gateway_endpoint_env`（环境变量名）与可选 `gemlatch_bin`。仅运行 Sol 写任务时，可省略 `gemlatch_bin` 和实际网关环境变量，并将 `[runtime].second_review` 设为 `"off"` 关闭自动异构二审。
 - `[repos.<repo_id>]`：设置目标仓库 `root`、未检出集成分支 `target_ref`（如 `refs/heads/orch/integration`）、`forbidden_paths` 与验收命令 `[repos.<repo_id>.checks]`。
 
 ### 3. 准备未检出目标集成分支
@@ -151,13 +151,27 @@ orch status <t_id|g_id> --config orch.toml [--json]
 | 退出码 | 含义 | 适用命令 |
 | --- | --- | --- |
 | `0` | `ready`（已通过机验与审阅，可收集拍板）或状态查询成功 | `wait`, `status` |
-| `10` | `needs_brain`（达到修复上限、二审未过或双通道异常，需主大脑介入） | `wait` |
+| `10` | `needs_brain`（目标不明确、权限或二审受阻、达到质量修复上限） | `wait` |
 | `11` | `failed` / `skipped` | `wait` |
 | `12` | `timed_out`（任务或图总期限耗尽） | `wait` |
 | `13` | `canceled`（已取消） | `wait` |
+| `14` | `infra_exhausted`（可用的执行通道或超时恢复机会已耗尽） | `wait` |
 | `20` | `wait_timeout`（`--timeout` 本地观察超时，任务仍在后台运行） | `wait` |
 | `21` | `not_found`（任务或图 ID 不存在） | `wait`, `status` |
 | `22` | `runtime_unavailable`（配置无效、数据库不可用或服务未就绪） | `wait`, `status` |
+
+### Sol 执行与超时
+
+- 单任务简报和 DAG 节点的 `TaskBrief.effort` 可设置为 `medium`、`high` 或 `xhigh`。省略时采用 `[workers.sol].reasoning_effort`。
+- `[runtime].idle_timeout_s` 默认为 180 秒，读取到 stdout 或 stderr 后重新计时。`wall_timeout_s` 默认为 900 秒，是单次 Sol 执行的硬上限。任一上限触发时回收整个 Win32 Job。任务仍受独立的 `task_deadline_s` 约束，验收检查使用 `validator_timeout_s`。
+- 旧版简报仍可通过 `attempt_timeout_s` 缩短 Sol 单次时限。Hydrogen 继续使用简报或 `[runtime]` 中的 `attempt_timeout_s`。
+- Sol 触发单次硬超时后，若可确认原 Codex 会话，且任务期限尚有余量、熔断器允许执行，运行时在原 worktree 中续跑同一会话。`timeout_resume_limit` 默认为 1，设为 0 可禁用。续跑次数与质量修复次数分别计数。续跑前用尽剩余任务时限，或续跑再次超时（包括达到任务期限）时，任务进入 `infra_exhausted`。
+- 写任务始终由 Sol 执行。执行通道超时耗尽、断开、限流、熔断或退出异常时，任务进入 `infra_exhausted`。独立的任务或图期限到期时进入 `timed_out`。
+
+### 账本与终态事件
+
+- `ledger_report.usage_coverage` 以 Sol 与 Hydrogen 的账本尝试为分母。它报告有任意用量的尝试数、四项 Token 计数均已知的尝试数，以及 `input_tokens`、`cached_input_tokens`、`output_tokens` 和 `reasoning_tokens` 各项的覆盖率与合计。旧账本行中缺失的字段保持未知。
+- 每个终态任务在数据库同目录的 `events.jsonl` 中追加一行，包括 `task_id`、`repo_id`、`kind`、`worker`、`effort`、`duration_ms`、四项 `usage`、`outcome` 和 `checks`。取消或图超时会立即更新任务状态。仍有活动尝试时，事件等到账本提交后写出，以包含已知的用量和耗时。`duration_ms` 为账本记录的执行和验证耗时总和。未知的 Token 数、执行通道和 effort 使用 `null`。启动时重放 SQLite 中尚待写入的事件，并按 `task_id` 去重。
 
 ---
 
@@ -166,7 +180,7 @@ orch status <t_id|g_id> --config orch.toml [--json]
 - **可配置模型与线路白名单**：`[workers.sol]` 必须通过 `allowed_providers` 与 `allowed_models` 双重校验（仅允许 `[A-Za-z0-9_.:/-]+`，长度 `1..=128`，且列表非空）。请求级 `TaskBrief` 启用 `#[serde(deny_unknown_fields)]`，严禁在派单时覆盖模型或线路。
 - **路径安全与禁改红线**：所有变更均对照基线做完整 diff 范围审计（已提交、暂存、未暂存、未跟踪及意外忽略文件），统一拒绝路径逃逸、ADS、越界重解析点，且 `.git/**` 与 `repos.forbidden_paths` 强制优先于 `allowed_globs`。
 - **凭证仅传环境变量名**：配置中 `credential_env` 与 `gateway_endpoint_env` 仅接受合法环境变量名，启动时拦截明文密钥或 URL；转录日志与错误摘要在落盘前执行脱敏与字节截断。
-- **非交互零弹窗原则**：写任务默认 `interaction_policy = "no_prompt"`，绝不自动点击外部授权弹窗；Sol 故障时默认降级至 Hydrogen 只读诊断并交回主大脑裁决。
+- **非交互零弹窗原则**：写任务默认 `interaction_policy = "no_prompt"`，绝不自动点击外部授权弹窗。权限阻塞通过 `needs_brain` 交回主大脑裁决。
 
 ---
 
@@ -192,7 +206,7 @@ orch-runtime/
 │   ├── git/                       # worktree 管理、CAS update-ref 合并与对账
 │   ├── platform/                  # Win32 Job Object 与单实例互斥锁
 │   └── store/                     # SQLite WAL 事务、恢复与账本查询
-└── tests/                         # 38 个集成测试；全项目共 63 个自动化测试（另含 25 个源码内单测）
+└── tests/                         # CLI、MCP、执行器与 Git 工作流的集成测试
 ```
 
 - [架构设计文档 v1](docs/architecture-plan-v1.md)
@@ -214,5 +228,5 @@ cargo test --locked
 - **平台与成熟度**：v0.1.0 为实验性早期预览版，目前仅支持 Windows 10/11；进程树管理依赖 Win32 Job Object，尚不支持 Linux/macOS。
 - **受信本地环境**：仓库验收命令继承宿主环境变量，并以当前用户权限运行。worktree 与 Job Object 提供工作区隔离和进程生命周期管理，不构成运行不受信代码的安全沙箱。
 - **大 diff 截断**：子进程 stdout/stderr 默认各最多保留 1 MiB，当前 Git 调用未将截断标志作为失败处理；大 diff 及相关审阅证据可能不完整，需拆分任务并人工复核。
-- **可选通道的边界**：仅启用 Sol 可以执行任务，但无法完成依赖 Hydrogen 的异构二审或跨通道降级；需要该通道而不可用时，任务可能转为 `needs_brain`，需人工介入。
+- **可选通道的边界**：只读任务和异构二审需要 Hydrogen。二审通道不可用时，待审写任务进入 `needs_brain`。
 - **v0.2 计划加固**：验收子进程环境变量白名单、输出截断显式报错与大 diff 完整性校验、审阅证据完整性检查；这些能力尚未在 v0.1.0 实现。

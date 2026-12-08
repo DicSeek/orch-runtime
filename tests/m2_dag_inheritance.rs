@@ -16,15 +16,15 @@ use orch_runtime::{
     acceptance::RealAcceptanceRunner,
     config::Config,
     domain::{
-        Access, CleanupState, DiffSummary, ExecutionState, FailureClass, TaskBrief,
-        RECEIPT_MAX_BYTES,
+        Acceptance, Access, CleanupState, DiffSummary, ExecutionState, FailureClass, GraphSpec,
+        TaskBrief, RECEIPT_MAX_BYTES,
     },
     git::{self, GitFinalizeHandler},
     mcp::McpServer,
     scheduler::{
         AcceptanceOutcome, AcceptanceRunner, AttemptOutcome, AttemptRequest, BoxFuture,
-        MockAcceptanceRunner, MockFinalizeHandler, MockHealthChecker, MockWorkerExecutor,
-        Scheduler, WorkerExecutor,
+        MockAcceptanceRunner, MockClock, MockFinalizeHandler, MockHealthChecker,
+        MockWorkerExecutor, Scheduler, WorkerExecutor, WorkerUsage,
     },
     store::Store,
 };
@@ -114,6 +114,7 @@ fn write_brief(repo_id: &str, objective: &str) -> TaskBrief {
         checks: vec![],
         upstream_artifacts: BTreeMap::new(),
         attempt_timeout_s: Some(30),
+        effort: None,
         task_deadline_s: Some(120),
         interaction_policy: None,
         second_review: None,
@@ -138,6 +139,7 @@ fn read_brief(
         checks: vec![],
         upstream_artifacts,
         attempt_timeout_s: Some(30),
+        effort: None,
         task_deadline_s: Some(120),
         interaction_policy: None,
         second_review: None,
@@ -577,7 +579,7 @@ async fn test_3_branch_failure_skipped_propagation_and_graph_cancel() {
     store.sync_repos(&cfg).unwrap();
     let store_arc = Arc::new(Mutex::new(store));
 
-    // A fails on Sol with no Hydrogen fallback (Hydrogen unavailable)
+    // A exhausts Sol infrastructure and its dependents are skipped
     let health = MockHealthChecker::default();
     health.set_status(orch_runtime::scheduler::ChannelHealthStatus {
         worker: orch_runtime::domain::Worker::Hydrogen,
@@ -593,6 +595,7 @@ async fn test_3_branch_failure_skipped_propagation_and_graph_cancel() {
             failure_class: FailureClass::ExecutionError,
             detail: "boom".to_owned(),
             retry_after_s: None,
+            usage: None,
         },
         AttemptOutcome::Completed {
             session_id: "s_d".to_owned(),
@@ -654,7 +657,7 @@ async fn test_3_branch_failure_skipped_propagation_and_graph_cancel() {
     {
         let store = store_arc.lock().unwrap();
         let g = store.get_graph_record(&gid).unwrap();
-        assert_eq!(g.execution_state, ExecutionState::NeedsBrain);
+        assert_eq!(g.execution_state, ExecutionState::InfraExhausted);
         let tasks = store.list_graph_tasks(&gid).unwrap();
         let a = tasks
             .iter()
@@ -668,7 +671,7 @@ async fn test_3_branch_failure_skipped_propagation_and_graph_cancel() {
             .iter()
             .find(|t| t.node_id.as_deref() == Some("D"))
             .unwrap();
-        assert_eq!(a.execution_state, ExecutionState::NeedsBrain);
+        assert_eq!(a.execution_state, ExecutionState::InfraExhausted);
         assert_eq!(b.execution_state, ExecutionState::Skipped);
         assert_eq!(d.execution_state, ExecutionState::Ready);
     }
@@ -882,6 +885,33 @@ async fn test_5_read_lease_protects_upstream_worktree_until_released() {
 
 #[tokio::test]
 async fn test_6_graph_deadline_timeout_and_cli_exit_code_12() {
+    struct DeadlineWorker {
+        started: CancellationToken,
+        stopping: CancellationToken,
+        finish: CancellationToken,
+    }
+
+    impl WorkerExecutor for DeadlineWorker {
+        fn execute<'a>(&'a self, req: AttemptRequest) -> BoxFuture<'a, AttemptOutcome> {
+            Box::pin(async move {
+                self.started.cancel();
+                req.cancel.cancelled().await;
+                self.stopping.cancel();
+                self.finish.cancelled().await;
+                AttemptOutcome::Canceled {
+                    session_id: Some("graph_session".to_owned()),
+                    usage: Some(WorkerUsage {
+                        input_tokens: Some(10),
+                        cached_input_tokens: Some(4),
+                        output_tokens: Some(5),
+                        reasoning_tokens: Some(2),
+                        cost_usd: None,
+                    }),
+                }
+            })
+        }
+    }
+
     let dir = tempdir().unwrap();
     let repo_root = dir.path().join("repo");
     fs::create_dir_all(&repo_root).unwrap();
@@ -890,25 +920,24 @@ async fn test_6_graph_deadline_timeout_and_cli_exit_code_12() {
     store.sync_repos(&cfg).unwrap();
     let store_arc = Arc::new(Mutex::new(store));
 
-    let worker = Arc::new(MockWorkerExecutor::with_outcomes([
-        AttemptOutcome::Completed {
-            session_id: "s1".to_owned(),
-            candidate_oid: None,
-            summary: "slow".to_owned(),
-            diff_stats: None,
-            usage: None,
-        },
-    ]));
-    worker.set_delay(Duration::from_secs(5));
-
-    let scheduler = Arc::new(Scheduler::new(
-        Arc::clone(&store_arc),
-        cfg,
-        worker,
-        Arc::new(MockAcceptanceRunner::with_outcomes([])),
-        Arc::new(MockFinalizeHandler),
-        Arc::new(MockHealthChecker::default()),
-    ));
+    let worker = Arc::new(DeadlineWorker {
+        started: CancellationToken::new(),
+        stopping: CancellationToken::new(),
+        finish: CancellationToken::new(),
+    });
+    let clock = Arc::new(MockClock::new(Utc::now()));
+    let log_path = cfg.runtime.db_path.with_file_name("events.jsonl");
+    let scheduler = Arc::new(
+        Scheduler::new(
+            Arc::clone(&store_arc),
+            cfg,
+            Arc::clone(&worker) as _,
+            Arc::new(MockAcceptanceRunner::default()),
+            Arc::new(MockFinalizeHandler),
+            Arc::new(MockHealthChecker::default()),
+        )
+        .with_clock(clock.clone()),
+    );
     let mcp = McpServer::new(Arc::clone(&scheduler));
 
     let dg = mcp
@@ -935,20 +964,36 @@ async fn test_6_graph_deadline_timeout_and_cli_exit_code_12() {
         .unwrap();
     let (_, dg_val) = parse_tool_text(&dg);
     let graph_id = dg_val["graph_id"].as_str().unwrap().to_owned();
+    let running_id = dg_val["node_task_ids"]["A"].as_str().unwrap();
+    let queued_id = dg_val["node_task_ids"]["B"].as_str().unwrap();
+    let deadline = store_arc
+        .lock()
+        .unwrap()
+        .get_graph_record(&graph_id)
+        .unwrap()
+        .deadline_at
+        .unwrap();
 
     let shutdown = CancellationToken::new();
     let sched_clone = Arc::clone(&scheduler);
     let sched_shutdown = shutdown.clone();
     let sched_handle = tokio::spawn(async move {
-        let _ = sched_clone.run(sched_shutdown).await;
+        sched_clone.run(sched_shutdown).await.unwrap();
     });
 
-    // Wait until graph deadline expires and scheduler times out the graph
-    tokio::time::sleep(Duration::from_millis(1400)).await;
-    {
-        let mut store = store_arc.lock().unwrap();
-        let _ = store.timeout_expired_graphs(Utc::now());
-    }
+    tokio::time::timeout(Duration::from_secs(5), worker.started.cancelled())
+        .await
+        .unwrap();
+    clock.set(deadline);
+    scheduler.wake();
+    tokio::time::timeout(Duration::from_secs(5), worker.stopping.cancelled())
+        .await
+        .unwrap();
+    let pending = fs::read_to_string(&log_path).unwrap();
+    assert_eq!(pending.lines().count(), 1);
+    let queued_event: Value = serde_json::from_str(&pending).unwrap();
+    assert_eq!(queued_event["task_id"], queued_id);
+    assert_eq!(queued_event["outcome"], "timed_out");
 
     let wait_out = tokio::task::spawn_blocking({
         let cfg_path = cfg_path.clone();
@@ -965,8 +1010,9 @@ async fn test_6_graph_deadline_timeout_and_cli_exit_code_12() {
     .await
     .unwrap();
 
+    worker.finish.cancel();
     shutdown.cancel();
-    let _ = sched_handle.await;
+    sched_handle.await.unwrap();
 
     assert_eq!(
         wait_out.status.code(),
@@ -975,6 +1021,303 @@ async fn test_6_graph_deadline_timeout_and_cli_exit_code_12() {
         wait_out.status.code(),
         String::from_utf8_lossy(&wait_out.stdout)
     );
+    let log = fs::read_to_string(log_path).unwrap();
+    assert_eq!(log.lines().count(), 2);
+    assert!(log.starts_with(&pending));
+    let active_event: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(active_event["task_id"], running_id);
+    assert_eq!(active_event["outcome"], "timed_out");
+    assert!(active_event["duration_ms"].as_u64().unwrap() > 0);
+    assert_eq!(
+        active_event["usage"],
+        json!({
+            "input_tokens": 10, "cached_input_tokens": 4, "output_tokens": 5, "reasoning_tokens": 2
+        })
+    );
+}
+
+#[derive(Default)]
+struct GatedAcceptance {
+    started: CancellationToken,
+    stopping: CancellationToken,
+    release: CancellationToken,
+}
+
+impl AcceptanceRunner for GatedAcceptance {
+    fn run<'a>(
+        &'a self,
+        _task: &'a orch_runtime::store::TaskRecord,
+        _candidate_oid: Option<&'a str>,
+        _timeout: Duration,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, AcceptanceOutcome> {
+        Box::pin(async move {
+            self.started.cancel();
+            cancel.cancelled().await;
+            self.stopping.cancel();
+            self.release.cancelled().await;
+            AcceptanceOutcome {
+                passed: false,
+                checks_summary: BTreeMap::from([
+                    ("diff_scope".to_owned(), "pass".to_owned()),
+                    ("rust_test".to_owned(), "canceled".to_owned()),
+                ]),
+                failure_feedback: None,
+                diff_stats: None,
+            }
+        })
+    }
+}
+
+fn completed_attempt_for_validation() -> AttemptOutcome {
+    AttemptOutcome::Completed {
+        session_id: "validation_session".to_owned(),
+        candidate_oid: Some("candidate".to_owned()),
+        summary: String::new(),
+        diff_stats: None,
+        usage: Some(WorkerUsage {
+            input_tokens: Some(21),
+            cached_input_tokens: Some(8),
+            output_tokens: Some(13),
+            reasoning_tokens: Some(3),
+            cost_usd: None,
+        }),
+    }
+}
+
+enum ValidationStop {
+    TaskCancel,
+    GraphDeadline,
+    ValidatorTimeout,
+}
+
+async fn assert_terminal_event_waits_for_validation(stop: ValidationStop) {
+    let dir = tempdir().unwrap();
+    let (_, mut cfg) = write_test_config(dir.path(), dir.path());
+    cfg.runtime.quality_repair_limit = 0;
+    if matches!(stop, ValidationStop::ValidatorTimeout) {
+        cfg.runtime.validator_timeout_s = 1;
+    }
+    let mut store = Store::open(&cfg.runtime.db_path).unwrap();
+    store.sync_repos(&cfg).unwrap();
+    let mut brief = write_brief("orch-pilot", "validate completed worker changes");
+    brief.checks.push("rust_test".to_owned());
+    let defaults = cfg.runtime.task_defaults();
+    let (task_id, graph_deadline) = if matches!(stop, ValidationStop::GraphDeadline) {
+        let spec: GraphSpec = serde_json::from_value(json!({
+            "schema_version": 1,
+            "repo_id": "orch-pilot",
+            "nodes": [{ "node_id": "A", "brief": brief }],
+            "result_node_ids": ["A"],
+            "graph_deadline_s": 30
+        }))
+        .unwrap();
+        let graph = store
+            .enqueue_graph_idempotent(
+                "dispatch_graph",
+                "validation_graph",
+                &spec,
+                "base",
+                defaults,
+            )
+            .unwrap();
+        let deadline = store.get_graph_record(&graph.graph_id).unwrap().deadline_at;
+        (graph.node_task_ids["A"].clone(), deadline)
+    } else {
+        let task = store
+            .enqueue_task_idempotent("dispatch", "validation_task", &brief, "base", defaults)
+            .unwrap();
+        (task.receipt.id, None)
+    };
+    let db_path = cfg.runtime.db_path.clone();
+    let log_path = db_path.with_file_name("events.jsonl");
+    let store = Arc::new(Mutex::new(store));
+    let runner = Arc::new(GatedAcceptance::default());
+    let now = Utc::now();
+    let clock = Arc::new(MockClock::new(now));
+    let scheduler = Arc::new(
+        Scheduler::new(
+            Arc::clone(&store),
+            cfg,
+            Arc::new(MockWorkerExecutor::with_outcomes([
+                completed_attempt_for_validation(),
+            ])),
+            Arc::clone(&runner) as Arc<dyn AcceptanceRunner>,
+            Arc::new(MockFinalizeHandler),
+            Arc::new(MockHealthChecker::default()),
+        )
+        .with_clock(clock.clone()),
+    );
+    let active_scheduler = Arc::clone(&scheduler);
+    let handle = tokio::spawn(async move { active_scheduler.run_once().await.unwrap() });
+    let wait = Duration::from_secs(5);
+    tokio::time::timeout(wait, runner.started.cancelled())
+        .await
+        .unwrap();
+
+    let db = rusqlite::Connection::open(db_path).unwrap();
+    let attempt_status: String = db
+        .query_row(
+            "SELECT status FROM attempts WHERE task_id = ?1",
+            [&task_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(attempt_status, "completed");
+    let (held_state, terminal_state, reason) = match stop {
+        ValidationStop::TaskCancel => {
+            assert_eq!(
+                scheduler.cancel_task(&task_id, None).unwrap(),
+                (true, ExecutionState::Canceled)
+            );
+            (
+                ExecutionState::Canceled,
+                ExecutionState::Canceled,
+                "user_canceled",
+            )
+        }
+        ValidationStop::GraphDeadline => {
+            clock.set(graph_deadline.unwrap());
+            assert!(!scheduler.run_once().await.unwrap());
+            (
+                ExecutionState::TimedOut,
+                ExecutionState::TimedOut,
+                "graph_deadline_exceeded",
+            )
+        }
+        ValidationStop::ValidatorTimeout => (
+            ExecutionState::Verifying,
+            ExecutionState::NeedsBrain,
+            "quality_repair_limit_exceeded",
+        ),
+    };
+    tokio::time::timeout(wait, runner.stopping.cancelled())
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .get_task(&task_id)
+            .unwrap()
+            .execution_state,
+        held_state
+    );
+    assert!(
+        !log_path.exists(),
+        "validator still has check results to report"
+    );
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    runner.release.cancel();
+    assert!(tokio::time::timeout(wait, handle).await.unwrap().unwrap());
+    let log = fs::read_to_string(log_path).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    let event: Value = serde_json::from_str(&log).unwrap();
+    assert_eq!(event["task_id"], task_id);
+    assert_eq!(event["outcome"], terminal_state.as_str());
+    let mut expected_checks = json!({"diff_scope": "pass", "rust_test": "canceled"});
+    if matches!(stop, ValidationStop::ValidatorTimeout) {
+        expected_checks["validator"] = json!("timeout");
+    }
+    assert_eq!(event["checks"], expected_checks);
+    assert_eq!(
+        event["usage"],
+        json!({"input_tokens": 21, "cached_input_tokens": 8, "output_tokens": 13, "reasoning_tokens": 3})
+    );
+    let store = store.lock().unwrap();
+    assert_eq!(store.get_task(&task_id).unwrap().reason_code, reason);
+    assert_eq!(
+        store.get_task_acceptance(&task_id).unwrap().0,
+        Acceptance::Fail
+    );
+    let report = store
+        .ledger_report(now - chrono::TimeDelta::seconds(1), scheduler.now_utc())
+        .unwrap();
+    let validator = &report.by_channel["validator"];
+    assert_eq!(validator.total, 1);
+    assert!(validator.total_duration_ms >= 20);
+    assert_eq!(validator.usage_known_count, 0);
+    assert_eq!(
+        event["duration_ms"],
+        report.by_channel["sol"].total_duration_ms + validator.total_duration_ms
+    );
+}
+
+#[tokio::test]
+async fn task_cancel_waits_for_validation_before_terminal_export() {
+    assert_terminal_event_waits_for_validation(ValidationStop::TaskCancel).await;
+}
+
+#[tokio::test]
+async fn graph_deadline_waits_for_validation_before_terminal_export() {
+    assert_terminal_event_waits_for_validation(ValidationStop::GraphDeadline).await;
+}
+
+#[tokio::test]
+async fn validator_timeout_preserves_check_results_from_cleanup() {
+    assert_terminal_event_waits_for_validation(ValidationStop::ValidatorTimeout).await;
+}
+
+#[tokio::test]
+async fn exhausted_validation_budget_releases_terminal_export() {
+    struct DeadlineWorker(Arc<MockClock>);
+
+    impl WorkerExecutor for DeadlineWorker {
+        fn execute<'a>(&'a self, req: AttemptRequest) -> BoxFuture<'a, AttemptOutcome> {
+            self.0.set(req.task.deadline_at.unwrap());
+            Box::pin(async { completed_attempt_for_validation() })
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let (_, cfg) = write_test_config(dir.path(), dir.path());
+    let mut store = Store::open(&cfg.runtime.db_path).unwrap();
+    store.sync_repos(&cfg).unwrap();
+    let task_id = store
+        .enqueue_task_idempotent(
+            "dispatch",
+            "expired_before_validation",
+            &write_brief("orch-pilot", "run out of task time before validation"),
+            "base",
+            cfg.runtime.task_defaults(),
+        )
+        .unwrap()
+        .receipt
+        .id;
+    let log_path = cfg.runtime.db_path.with_file_name("events.jsonl");
+    let store = Arc::new(Mutex::new(store));
+    let runner = Arc::new(GatedAcceptance::default());
+    let now = Utc::now();
+    let clock = Arc::new(MockClock::new(now));
+    let scheduler = Scheduler::new(
+        Arc::clone(&store),
+        cfg,
+        Arc::new(DeadlineWorker(clock.clone())),
+        Arc::clone(&runner) as Arc<dyn AcceptanceRunner>,
+        Arc::new(MockFinalizeHandler),
+        Arc::new(MockHealthChecker::default()),
+    )
+    .with_clock(clock);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), scheduler.run_once())
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert!(!runner.started.is_cancelled());
+    let event: Value = serde_json::from_str(&fs::read_to_string(log_path).unwrap()).unwrap();
+    assert_eq!(event["task_id"], task_id);
+    assert_eq!(event["outcome"], "timed_out");
+    assert_eq!(event["checks"], json!({"validator": "timeout"}));
+    let store = store.lock().unwrap();
+    assert_eq!(
+        store.get_task(&task_id).unwrap().reason_code,
+        "task_deadline_exceeded"
+    );
+    let report = store.ledger_report(now, scheduler.now_utc()).unwrap();
+    assert_eq!(report.by_channel["validator"].total_duration_ms, 0);
+    assert_eq!(report.by_channel["validator"].failure_classes["timeout"], 1);
 }
 
 #[tokio::test]

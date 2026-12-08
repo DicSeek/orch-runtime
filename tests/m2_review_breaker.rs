@@ -93,6 +93,7 @@ fn write_brief(globs: Vec<&str>, second_review: Option<SecondReview>) -> TaskBri
         checks: vec![],
         upstream_artifacts: BTreeMap::new(),
         attempt_timeout_s: Some(30),
+        effort: None,
         task_deadline_s: Some(120),
         interaction_policy: None,
         second_review,
@@ -117,6 +118,7 @@ fn read_brief(
         checks: vec![],
         upstream_artifacts,
         attempt_timeout_s: Some(30),
+        effort: None,
         task_deadline_s: Some(120),
         interaction_policy: Some(InteractionPolicy::NoPrompt),
         second_review: None,
@@ -579,7 +581,7 @@ impl WorkerExecutor for BarrierSolExecutor {
                     AttemptOutcome::Completed {
                         session_id: format!("hyd_{}", req.task.id),
                         candidate_oid: None,
-                        summary: "degraded diagnosis".to_owned(),
+                        summary: "unexpected Hydrogen call".to_owned(),
                         diff_stats: None,
                         usage: None,
                     }
@@ -603,25 +605,10 @@ async fn test_3_402_persistent_cooldown_restart_retention_and_single_half_open_p
     let clock = Arc::new(MockClock::new(t0));
 
     let worker1 = Arc::new(MockWorkerExecutor::with_outcomes([
-        // Task 1 Sol 402 -> opens Sol breaker for 600s, degrades to Hydrogen diagnosis
         AttemptOutcome::ChannelFault {
             failure_class: FailureClass::PaymentRequired402,
             detail: "insufficient credits".to_owned(),
             retry_after_s: None,
-        },
-        AttemptOutcome::Completed {
-            session_id: "hyd_diag_1".to_owned(),
-            candidate_oid: None,
-            summary: "diag 1".to_owned(),
-            diff_stats: None,
-            usage: None,
-        },
-        // Task 2 should skip Sol completely and go straight to Hydrogen diagnosis
-        AttemptOutcome::Completed {
-            session_id: "hyd_diag_2".to_owned(),
-            candidate_oid: None,
-            summary: "diag 2".to_owned(),
-            diff_stats: None,
             usage: None,
         },
     ]));
@@ -654,7 +641,7 @@ async fn test_3_402_persistent_cooldown_restart_retention_and_single_half_open_p
     assert!(scheduler1.run_once().await.unwrap());
     assert_eq!(
         store.lock().unwrap().get_task(&t1).unwrap().execution_state,
-        ExecutionState::NeedsBrain
+        ExecutionState::InfraExhausted
     );
 
     let sol_key = BreakerKey::for_worker(Worker::Sol, &cfg);
@@ -689,7 +676,7 @@ async fn test_3_402_persistent_cooldown_restart_retention_and_single_half_open_p
     assert!(scheduler1.run_once().await.unwrap());
     assert_eq!(
         store.lock().unwrap().get_task(&t2).unwrap().execution_state,
-        ExecutionState::NeedsBrain
+        ExecutionState::InfraExhausted
     );
     let reqs1 = worker1.recorded_requests();
     assert_eq!(
@@ -702,7 +689,7 @@ async fn test_3_402_persistent_cooldown_restart_retention_and_single_half_open_p
             .iter()
             .filter(|r| r.worker == Worker::Hydrogen)
             .count(),
-        2
+        0
     );
 
     // Simulate process restart: drop scheduler1/store and reopen Store + Scheduler
@@ -802,7 +789,7 @@ async fn test_3_402_persistent_cooldown_restart_retention_and_single_half_open_p
         1,
         "strictly one concurrent task may acquire the half_open probe lease"
     );
-    assert_eq!(barrier_exec.hyd_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(barrier_exec.hyd_calls.load(Ordering::SeqCst), 0);
 
     let b_final = reopened_store
         .lock()
@@ -833,12 +820,6 @@ async fn test_4_429_retry_after_and_transient_3_failure_threshold() {
             failure_class: FailureClass::RateLimited429,
             detail: "slow down".to_owned(),
             retry_after_s: Some(42),
-        },
-        AttemptOutcome::Completed {
-            session_id: "h1".to_owned(),
-            candidate_oid: None,
-            summary: "diag".to_owned(),
-            diff_stats: None,
             usage: None,
         },
         // 2) Probe succeeds after 42s -> closes breaker
@@ -854,12 +835,6 @@ async fn test_4_429_retry_after_and_transient_3_failure_threshold() {
             failure_class: FailureClass::Disconnected,
             detail: "reset 1".to_owned(),
             retry_after_s: None,
-        },
-        AttemptOutcome::Completed {
-            session_id: "h2".to_owned(),
-            candidate_oid: None,
-            summary: "diag".to_owned(),
-            diff_stats: None,
             usage: None,
         },
         // 4) Disconnected #2 -> stays closed
@@ -867,12 +842,6 @@ async fn test_4_429_retry_after_and_transient_3_failure_threshold() {
             failure_class: FailureClass::Disconnected,
             detail: "reset 2".to_owned(),
             retry_after_s: None,
-        },
-        AttemptOutcome::Completed {
-            session_id: "h3".to_owned(),
-            candidate_oid: None,
-            summary: "diag".to_owned(),
-            diff_stats: None,
             usage: None,
         },
         // 5) Disconnected #3 -> opens for transient_cooldown_s (120s)
@@ -880,12 +849,6 @@ async fn test_4_429_retry_after_and_transient_3_failure_threshold() {
             failure_class: FailureClass::Disconnected,
             detail: "reset 3".to_owned(),
             retry_after_s: None,
-        },
-        AttemptOutcome::Completed {
-            session_id: "h4".to_owned(),
-            candidate_oid: None,
-            summary: "diag".to_owned(),
-            diff_stats: None,
             usage: None,
         },
     ]));
@@ -981,6 +944,9 @@ async fn test_4_429_retry_after_and_transient_3_failure_threshold() {
             assert_eq!(b.last_failure_class, Some(FailureClass::Disconnected));
         }
     }
+    let requests = worker.recorded_requests();
+    assert_eq!(requests.len(), 5);
+    assert!(requests.iter().all(|req| req.worker == Worker::Sol));
 }
 
 #[tokio::test]

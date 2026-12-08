@@ -8,14 +8,14 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::domain::{
-    is_identifier, validate_repo_pattern, validate_task_timeouts, validate_timeout, TaskDefaults,
-    ValidationError, MAX_QUALITY_REPAIRS, SCHEMA_VERSION,
+    is_identifier, validate_repo_pattern, validate_task_timeouts, validate_timeout, Effort,
+    TaskDefaults, ValidationError, MAX_QUALITY_REPAIRS, SCHEMA_VERSION,
 };
 
 pub const DEFAULT_SOL_PROVIDER: &str = "openai";
 pub const ALLOWED_SOL_PROVIDERS: [&str; 1] = ["openai"];
 pub const SOL_MODEL: &str = "gpt-5-codex";
-pub const DEFAULT_SOL_REASONING_EFFORT: &str = "xhigh";
+pub const DEFAULT_SOL_REASONING_EFFORT: &str = "high";
 
 pub fn is_valid_sol_token(val: &str) -> bool {
     !val.is_empty()
@@ -55,6 +55,9 @@ pub struct RuntimeConfig {
     pub worktree_root: PathBuf,
     pub artifact_root: PathBuf,
     pub attempt_timeout_s: u64,
+    pub idle_timeout_s: u64,
+    pub wall_timeout_s: u64,
+    pub timeout_resume_limit: u32,
     pub task_deadline_s: u64,
     pub graph_deadline_s: u64,
     pub validator_timeout_s: u64,
@@ -82,6 +85,9 @@ impl Default for RuntimeConfig {
             worktree_root: PathBuf::from("state").join("worktrees"),
             artifact_root: PathBuf::from("state").join("artifacts"),
             attempt_timeout_s: defaults.attempt_timeout_s,
+            idle_timeout_s: 180,
+            wall_timeout_s: 900,
+            timeout_resume_limit: 1,
             task_deadline_s: defaults.task_deadline_s,
             graph_deadline_s: 4_500,
             validator_timeout_s: 180,
@@ -143,6 +149,13 @@ pub struct SolConfig {
 }
 
 impl SolConfig {
+    pub fn effort_for(&self, effort: Option<Effort>) -> &str {
+        match effort {
+            Some(effort) => effort.as_str(),
+            None => &self.reasoning_effort,
+        }
+    }
+
     pub fn validate_allowlist(&self) -> Result<(), ValidationError> {
         if self.allowed_providers.is_empty() {
             return Err(ValidationError::new(
@@ -337,6 +350,8 @@ impl Config {
         let runtime = &self.runtime;
         validate_task_timeouts(runtime.attempt_timeout_s, runtime.task_deadline_s)?;
         for (field, seconds) in [
+            ("idle_timeout_s", runtime.idle_timeout_s),
+            ("wall_timeout_s", runtime.wall_timeout_s),
             ("graph_deadline_s", runtime.graph_deadline_s),
             ("validator_timeout_s", runtime.validator_timeout_s),
             ("finalize_timeout_s", runtime.finalize_timeout_s),
@@ -368,6 +383,12 @@ impl Config {
             return Err(ValidationError::new(
                 "quality_repair_limit",
                 "must be at most 2",
+            ));
+        }
+        if runtime.timeout_resume_limit > 1 {
+            return Err(ValidationError::new(
+                "timeout_resume_limit",
+                "must be 0 or 1",
             ));
         }
         if !(1..=5).contains(&runtime.sol_max_parallel) {

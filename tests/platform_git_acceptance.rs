@@ -115,6 +115,7 @@ fn make_brief(checks: Vec<&str>, allowed_globs: Vec<&str>, request_id: &str) -> 
         checks: checks.into_iter().map(str::to_owned).collect(),
         upstream_artifacts: BTreeMap::new(),
         attempt_timeout_s: Some(30),
+        effort: None,
         task_deadline_s: Some(120),
         interaction_policy: None,
         second_review: None,
@@ -269,8 +270,11 @@ async fn test_1_win32_job_object_kills_grandchild_tree_on_cancel_and_timeout() {
         );
     }
 
-    // Part B: Timeout kills child + grandchild holding exclusive write lock.
-    {
+    // Either limit kills the job, including a grandchild holding an exclusive lock.
+    for kind in [
+        orch_runtime::platform::CommandTimeout::Idle,
+        orch_runtime::platform::CommandTimeout::Wall,
+    ] {
         let dir = tempdir().unwrap();
         let dir_path = dir.path().to_path_buf();
         let lock_file = dir_path.join("exclusive_lock_timeout.bin");
@@ -287,20 +291,77 @@ async fn test_1_win32_job_object_kills_grandchild_tree_on_cancel_and_timeout() {
             ],
             &dir_path,
         );
-        let out = run_command_in_job(spec, Duration::from_millis(2500), CancellationToken::new())
-            .await
-            .unwrap();
+        let timeout = Duration::from_secs(3);
+        let (wall, idle) = if kind == orch_runtime::platform::CommandTimeout::Idle {
+            (Duration::from_secs(15), Some(timeout))
+        } else {
+            (timeout, None)
+        };
+        let out = orch_runtime::platform::run_command_with_timeouts_in_job(
+            spec,
+            wall,
+            idle,
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
         assert!(out.timed_out);
+        assert_eq!(out.timeout_kind, Some(kind));
         assert!(!out.success());
 
-        if lock_file.exists() {
-            fs::remove_file(&lock_file)
-                .expect("lock file should be immediately deletable after timeout");
-        }
+        assert!(
+            ready_file.exists(),
+            "grandchild should acquire lock before the limit"
+        );
+        fs::remove_file(&lock_file)
+            .expect("lock file should be immediately deletable after timeout");
         drop(dir);
         assert!(
             !dir_path.exists(),
             "temp directory should be cleanly removed"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn streaming_either_pipe_extends_idle_time_without_extending_wall_time() {
+    use orch_runtime::platform::{run_command_with_timeouts_in_job, CommandTimeout};
+
+    let dir = tempdir().unwrap();
+    for stream in ["Out", "Error"] {
+        let script = format!(
+            "while ($true) {{ [Console]::{stream}.WriteLine('pulse'); [Console]::{stream}.Flush(); Start-Sleep -Milliseconds 150 }}"
+        );
+        let spec = CommandSpec::new(
+            "powershell",
+            vec![
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-Command".to_owned(),
+                script,
+            ],
+            dir.path(),
+        );
+        let output = run_command_with_timeouts_in_job(
+            spec,
+            Duration::from_secs(3),
+            Some(Duration::from_secs(2)),
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.timeout_kind, Some(CommandTimeout::Wall), "{stream}");
+        let bytes = if stream == "Out" {
+            output.stdout
+        } else {
+            output.stderr
+        };
+        assert!(
+            String::from_utf8_lossy(&bytes).lines().count() > 3,
+            "{stream}"
         );
     }
 }

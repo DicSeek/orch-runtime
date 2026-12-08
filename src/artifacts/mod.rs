@@ -313,6 +313,7 @@ target_ref = "refs/heads/orch/integration"
             checks: vec![],
             upstream_artifacts: BTreeMap::new(),
             attempt_timeout_s: None,
+            effort: None,
             task_deadline_s: None,
             interaction_policy: None,
             second_review: None,

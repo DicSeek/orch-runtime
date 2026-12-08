@@ -32,6 +32,7 @@ wire_enum!(InteractionPolicy {
     AllowHumanPrompt = "allow_human_prompt",
 });
 wire_enum!(SecondReview { KeyOnly = "key_only", Always = "always", Off = "off" });
+wire_enum!(Effort { Medium = "medium", High = "high", Xhigh = "xhigh" });
 wire_enum!(ExecutionState {
     Queued = "queued",
     Running = "running",
@@ -39,6 +40,7 @@ wire_enum!(ExecutionState {
     Reviewing = "reviewing",
     Ready = "ready",
     NeedsBrain = "needs_brain",
+    InfraExhausted = "infra_exhausted",
     Failed = "failed",
     TimedOut = "timed_out",
     Canceled = "canceled",
@@ -78,12 +80,60 @@ wire_enum!(Acceptance {
     NotRun = "not_run",
 });
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkerUsage {
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    #[serde(alias = "reasoning_output_tokens")]
+    pub reasoning_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
+impl WorkerUsage {
+    pub(crate) const TOKEN_FIELDS: [&'static str; 4] = [
+        "input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+    ];
+
+    pub(crate) fn tokens(&self) -> [Option<u64>; 4] {
+        [
+            self.input_tokens,
+            self.cached_input_tokens,
+            self.output_tokens,
+            self.reasoning_tokens,
+        ]
+    }
+
+    pub(crate) fn is_known(&self) -> bool {
+        self.tokens().iter().any(Option::is_some) || self.cost_usd.is_some()
+    }
+
+    pub(crate) fn add(&mut self, other: &Self) {
+        fn add_tokens(total: &mut Option<u64>, value: Option<u64>) {
+            if let Some(value) = value {
+                *total = Some(total.unwrap_or_default().saturating_add(value));
+            }
+        }
+
+        add_tokens(&mut self.input_tokens, other.input_tokens);
+        add_tokens(&mut self.cached_input_tokens, other.cached_input_tokens);
+        add_tokens(&mut self.output_tokens, other.output_tokens);
+        add_tokens(&mut self.reasoning_tokens, other.reasoning_tokens);
+        if let Some(cost) = other.cost_usd {
+            self.cost_usd = Some(self.cost_usd.unwrap_or_default() + cost);
+        }
+    }
+}
+
 impl ExecutionState {
     pub const fn is_terminal(self) -> bool {
         use ExecutionState::*;
         matches!(
             self,
-            Ready | NeedsBrain | Failed | TimedOut | Canceled | Skipped
+            Ready | NeedsBrain | InfraExhausted | Failed | TimedOut | Canceled | Skipped
         )
     }
 
@@ -92,7 +142,7 @@ impl ExecutionState {
         if self.is_terminal() {
             return false;
         }
-        matches!(to, Canceled | TimedOut | Failed)
+        matches!(to, Canceled | TimedOut | Failed | InfraExhausted)
             || matches!(
                 (self, to),
                 (Queued, Running | Skipped)
@@ -149,6 +199,7 @@ pub enum CliExitCode {
     Failed = 11,
     TimedOut = 12,
     Canceled = 13,
+    InfraExhausted = 14,
     WaitTimeout = 20,
     NotFound = 21,
     RuntimeUnavailable = 22,
@@ -160,6 +211,7 @@ impl CliExitCode {
         Some(match state {
             Ready => Self::Ready,
             NeedsBrain => Self::NeedsBrain,
+            InfraExhausted => Self::InfraExhausted,
             Failed | Skipped => Self::Failed,
             TimedOut => Self::TimedOut,
             Canceled => Self::Canceled,
@@ -212,6 +264,12 @@ pub struct TaskBrief {
     pub upstream_artifacts: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_timeout_s: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_effort",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub effort: Option<Effort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_deadline_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,6 +278,12 @@ pub struct TaskBrief {
     pub second_review: Option<SecondReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+}
+
+fn deserialize_effort<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Effort>, D::Error> {
+    Effort::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
@@ -299,9 +363,11 @@ impl TaskBrief {
     pub(crate) fn with_defaults(&self, defaults: TaskDefaults) -> Result<Self, ValidationError> {
         self.validate_with_defaults(defaults)?;
         let mut brief = self.clone();
-        brief
-            .attempt_timeout_s
-            .get_or_insert(defaults.attempt_timeout_s);
+        if brief.access == Access::Read {
+            brief
+                .attempt_timeout_s
+                .get_or_insert(defaults.attempt_timeout_s);
+        }
         brief
             .task_deadline_s
             .get_or_insert(defaults.task_deadline_s);
@@ -362,14 +428,7 @@ fn valid_artifact_reference(value: &str) -> bool {
 
 pub(crate) fn validate_task_timeouts(attempt: u64, deadline: u64) -> Result<(), ValidationError> {
     validate_timeout("attempt_timeout_s", attempt)?;
-    validate_timeout("task_deadline_s", deadline)?;
-    if deadline < attempt {
-        return Err(ValidationError::new(
-            "task_deadline_s",
-            "must be at least attempt_timeout_s",
-        ));
-    }
-    Ok(())
+    validate_timeout("task_deadline_s", deadline)
 }
 
 pub(crate) fn validate_timeout(field: &'static str, seconds: u64) -> Result<(), ValidationError> {
@@ -764,6 +823,7 @@ pub fn aggregate_graph_execution_state(
     let mut has_canceled = false;
     let mut has_timed_out = false;
     let mut has_needs_brain = false;
+    let mut has_infra_exhausted = false;
     let mut has_failed = false;
     let mut has_skipped = false;
     let mut count = 0usize;
@@ -778,6 +838,7 @@ pub fn aggregate_graph_execution_state(
             ExecutionState::Canceled => has_canceled = true,
             ExecutionState::TimedOut => has_timed_out = true,
             ExecutionState::NeedsBrain => has_needs_brain = true,
+            ExecutionState::InfraExhausted => has_infra_exhausted = true,
             ExecutionState::Failed => has_failed = true,
             ExecutionState::Skipped => has_skipped = true,
             ExecutionState::Ready => {}
@@ -796,6 +857,8 @@ pub fn aggregate_graph_execution_state(
         ExecutionState::TimedOut
     } else if has_needs_brain {
         ExecutionState::NeedsBrain
+    } else if has_infra_exhausted {
+        ExecutionState::InfraExhausted
     } else if has_failed {
         ExecutionState::Failed
     } else if has_skipped {
