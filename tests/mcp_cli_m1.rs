@@ -1,3 +1,5 @@
+mod common;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -66,7 +68,8 @@ rust_status_test = ["cargo", "test"]
 fn sample_write_brief(request_id: Option<&str>) -> TaskBrief {
     TaskBrief {
         schema_version: 1,
-        repo_id: "orch-pilot".to_owned(),
+        repo_id: Some("orch-pilot".to_owned()),
+        repo_path: None,
         kind: "fix".to_owned(),
         access: Access::Write,
         objective: "fix status sorting".to_owned(),
@@ -80,6 +83,7 @@ fn sample_write_brief(request_id: Option<&str>) -> TaskBrief {
         task_deadline_s: Some(120),
         interaction_policy: None,
         second_review: None,
+        auto_merge: None,
         request_id: request_id.map(str::to_owned),
     }
 }
@@ -100,7 +104,12 @@ fn parse_tool_text(resp: &Value) -> (bool, Value) {
 #[test]
 fn test_1_mcp_stdio_handshake_8_tools_and_ping() {
     let dir = tempdir().unwrap();
-    let (cfg_path, _) = write_test_config(dir.path());
+    let (cfg_path, cfg) = write_test_config(dir.path());
+    let _owner = common::TestScheduler::start(
+        &cfg_path,
+        &cfg.runtime.db_path,
+        &Command::new(env!("CARGO_BIN_EXE_orch")),
+    );
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_orch"))
         .args(["serve", "--config"])
@@ -677,6 +686,32 @@ fn test_5_cli_wait_and_status_exit_codes_and_readonly_behavior() {
         .unwrap();
     assert_eq!(out_22_wait.status.code(), Some(22));
 
+    for args in [
+        &["init", "-b", "main"][..],
+        &[
+            "-c",
+            "user.name=Orch Test",
+            "-c",
+            "user.email=orch-test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "baseline",
+        ],
+        &["branch", "orch/integration"],
+    ] {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&cfg.repos["orch-pilot"].root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     // Create DB and enqueue tasks in each terminal state + 1 live task
     let mut store = Store::open(&cfg.runtime.db_path).unwrap();
     store.sync_repos(&cfg).unwrap();
@@ -811,7 +846,7 @@ fn test_5_cli_wait_and_status_exit_codes_and_readonly_behavior() {
         .unwrap();
     assert_eq!(st_missing.status.code(), Some(21));
 
-    // Check wait exit codes 0, 10, 11, 12, 13, 14, 20, 21
+    // Both wait formats retain the execution exit code.
     for (tid, expected_code) in [
         (&t_ready, 0),
         (&t_nb, 10),
@@ -820,14 +855,24 @@ fn test_5_cli_wait_and_status_exit_codes_and_readonly_behavior() {
         (&t_can, 13),
         (&t_infra, 14),
     ] {
-        let out = Command::new(orch_bin)
-            .args(["wait", tid, "--config"])
-            .arg(&cfg_path)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(expected_code), "for task {tid}");
-        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(parsed["id"], *tid);
+        for collect in [false, true] {
+            let mut wait = Command::new(orch_bin);
+            wait.args(["wait", tid, "--config"]).arg(&cfg_path);
+            if collect {
+                wait.arg("--collect");
+            }
+            let out = wait.output().unwrap();
+            assert_eq!(out.status.code(), Some(expected_code), "for task {tid}");
+            let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(parsed["id"], *tid);
+            if collect {
+                assert!(out.stdout.len() <= 3000);
+                assert_eq!(
+                    store.get_decision_token(tid).unwrap().unwrap().0,
+                    parsed["decision_token"]
+                );
+            }
+        }
     }
 
     let out_21 = Command::new(orch_bin)

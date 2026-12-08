@@ -26,7 +26,7 @@
 
 ## 核心特性
 
-- **MCP 8 工具 + CLI 零轮询唤醒**：`orch serve --stdio` 提供 8 个标准 MCP 工具；`orch wait` / `orch status` 只读查询本地 SQLite WAL，支持稳定退出码。
+- **MCP 8 工具与 CLI 零轮询唤醒**。`orch serve --stdio` 提供 8 个标准 MCP 工具。`orch run` 可直接派单并收集结果。普通 `orch wait` 和 `orch status` 只读查询 SQLite WAL。
 - **DAG 拓扑调度与分支继承**：支持 `dispatch_graph` 依赖编排、`base_from` 代码分支继承、`review_of` 显式异构审阅节点，以及异常分支自动 `skipped` 传播。
 - **产物 SHA-256 校验与读租约**：上游产出通过 `{{node_id.report_path}}` / `{{node_id.diff_path}}` 占位符注入下游只读路径，发布前校验 SHA-256 与字节长度，并维护读租约引用计数，防止过早清理 worktree。
 - **Sol 最多 5 并发 + Glob 路径互斥**：按仓库将 `allowed_globs` 投影为路径前缀做静态互斥检查，支持 `serialize`（排队串行）与 `reject`（冲突拒单）策略。
@@ -48,7 +48,7 @@
             | stdio (JSON-RPC 2.0)                                | exit code + compact JSON
             v                                                     |
 +---------------------------------- orch.exe ---------------------+-----------+
-|  serve -> Scheduler -> Router                                               |
+|  serve -> SQLite control queue -> Scheduler -> Router                     |
 |             |            |--> Sol (Codex CLI in isolated git worktree, <=5) |
 |             |            \--> Hydrogen (GemLatch gateway/CLI, max_parallel=1)|
 |             +--> Acceptance (diff scope, checks, SHA-256, 2nd review)       |
@@ -56,7 +56,7 @@
 |             +--> Git Finalize (detached integration + update-ref CAS)       |
 |             +--> SQLite WAL + Artifact Store                                |
 |                                    ^                                        |
-|  wait / status --------------------+ (read-only short transactions)         |
+|  run / wait / status --------------+ (queue, collect, observe)             |
 +-----------------------------------------------------------------------------+
 ```
 
@@ -133,7 +133,7 @@ git -C C:\path\to\your-repo branch orch/integration HEAD
 | 工具名 | 必填参数 | 可选参数 | 说明 |
 | --- | --- | --- | --- |
 | `dispatch` | `request_id`, `brief` | - | 校验并幂等入队单个任务简报，秒级返回 `task_id` |
-| `dispatch_graph` | `schema_version`, `repo_id`, `request_id`, `nodes`, `result_node_ids` | `graph_deadline_s` | 原子校验无环 DAG 并入队，支持 `base_from` 与 `review_of` |
+| `dispatch_graph` | `schema_version`, `repo_id`, `request_id`, `nodes`, `result_node_ids` | `graph_deadline_s`, `auto_merge` | 原子校验无环 DAG 并入队，支持 `base_from` 与 `review_of` |
 | `task_status` | `id` | `cursor` | 只读查询任务或图的紧凑状态快照与 `event_seq` |
 | `task_collect` | `id` | `node_id` | 终态后收集 `<= 3000` 字节紧凑验收包、产物索引与 `decision_token` |
 | `task_cancel` | `request_id`, `id` | `reason` | 通过 `CancellationToken` 与 CAS 状态转换取消活跃任务/图 |
@@ -141,24 +141,55 @@ git -C C:\path\to\your-repo branch orch/integration HEAD
 | `channel_health` | - | `channel` | 探测 `hydrogen` / `sol` 可用性与熔断器状态 |
 | `ledger_report` | `from_utc`, `to_utc` | `repo_id`, `channel`, `cursor` | 按 UTC 时间范围聚合执行统计、耗时与失败分类账本 |
 
-### `orch wait` / `orch status` 退出码
+### CLI 派单与收集
 
 ```powershell
-orch wait <t_id|g_id> --config orch.toml [--timeout <seconds>]
+orch run --config orch.toml --brief-file brief.json --request-id <UUID> [--auto-merge-low-risk] [--repo-path <absolute>]
+orch run --config orch.toml --graph-file graph.json --request-id <UUID> [--auto-merge-low-risk]
+orch wait <t_id|g_id> --config orch.toml [--timeout <seconds>] [--collect]
 orch status <t_id|g_id> --config orch.toml [--json]
 ```
 
+- `run` 提交 JSON 简报或 DAG 后立即刷新第一行 JSONL，内容只有 `task_id`（或 `graph_id`）和 `"status":"queued"`。结束时再写一行收据，诊断输出到 stderr。对同一数据库，CLI `run` 与 MCP `dispatch` 共用任务幂等键，CLI `run` 与 MCP `dispatch_graph` 共用 DAG 幂等键。UUID 统一为标准格式。CLI 文件或 MCP 简报内的 `request_id` 必须与外部 ID 一致。提交内容的指纹忽略这一顶层 ID，其他字段改变会返回 `idempotency_conflict`。旧版 `run`、`dispatch` 和 `dispatch_graph` 记录在原指纹可验证且结果唯一时返回原 ID。历史记录不一致或存在多个结果时返回 `idempotency_conflict`。
+- `run`、`wait --collect` 和 `serve` 使用同一数据库的后台调度器与工作通道环境。数据库首次启动时绑定配置文件的规范路径和解析默认值、相对路径后的有效配置指纹。使用其他配置文件，或客户端与在线调度器的指纹不一致时，会在入队前返回 `configuration_mismatch`（CLI 退出码 `22`）。首次接管已有 Phase 1 数据库时先停掉旧进程，并使用与已登记仓库的 ID、根目录、目标引用和完整策略一致的配置启动。数据库已有登记记录时，首次接管要求登记集合完全匹配。
+- 更新配置时，在原绑定路径编辑配置，等待现有调度器空闲退出，再用新配置重启客户端。下一任调度器在持有同一数据库的调度锁时，一次性写入新指纹和仓库登记。删除 `[repos.<repo_id>]` 后，新任务和 DAG 使用该 ID 提交会返回 `unknown_repo`。历史任务仍可收集、拍板和清理，按路径提交只会匹配当前登记。配置更新前未处理的旧指纹 MCP 控制请求会报 `configuration_mismatch`，可使用原业务 `request_id` 重试。
+- `serve` 通过 SQLite 控制请求队列调用调度器。断开 stdio 或终止 `run` 进程后，后台调度器仍可继续工作。调度器在队列和进行中的工作清空后空闲约 5 秒退出。后台诊断写入数据库同目录的 `*.scheduler.log`。
+- Windows 宿主 Job 若禁止进程脱离，且同一数据库尚无在线调度器，`run` 和 `serve` 会在入队前返回 `unsupported_host_job`（退出码 `22`）。请在该 Job 外用同一份配置启动 `orch serve --config orch.toml --stdio`。受限宿主可以使用已经在线的调度器。调度器空闲退出后，下一次冷启动仍需在允许脱离的环境中执行。
+- `wait --collect` 和 MCP `task_collect` 生成相同的紧凑 JSON。CLI 收据连同换行最多 3000 UTF-8 字节。`--collect` 将 `decision_token` 写入 SQLite。正在执行、等待自动合并结算或处于 `merging` 的任务或 DAG 返回 `not_ready`，`wait --collect` 会在需要时启动或复用调度器完成恢复后再返回收据。恢复继续处理未过期的排队任务，已被中断的执行进入 `infra_exhausted`（`runtime_interrupted`）。已结算的收据可直接读取。普通 `wait` 和 `status` 始终只读。`wait --timeout` 到期后可再次等待同一个 ID。
+- DAG 合并先持久化 `cleanup=remove` 意图，再以 CAS 更新目标引用。恢复时若 CAS 已生效，收据返回原 `commit_sha`。工作树移除受租约和路径检查约束，暂时无法移除时返回 `cleanup_pending`，可在之后的调度器启动或再次请求清理时重试。清理保留产物。
+
 | 退出码 | 含义 | 适用命令 |
 | --- | --- | --- |
-| `0` | `ready`（已通过机验与审阅，可收集拍板）或状态查询成功 | `wait`, `status` |
-| `10` | `needs_brain`（目标不明确、权限或二审受阻、达到质量修复上限） | `wait` |
-| `11` | `failed` / `skipped` | `wait` |
-| `12` | `timed_out`（任务或图总期限耗尽） | `wait` |
-| `13` | `canceled`（已取消） | `wait` |
-| `14` | `infra_exhausted`（可用的执行通道或超时恢复机会已耗尽） | `wait` |
+| `0` | `ready`（已通过机验与审阅，可收集拍板）或状态查询成功 | `run`, `wait`, `status` |
+| `10` | `needs_brain`（目标不明确、权限或二审受阻、达到质量修复上限） | `run`, `wait` |
+| `11` | `failed` / `skipped` | `run`, `wait` |
+| `12` | `timed_out`（任务或图总期限耗尽） | `run`, `wait` |
+| `13` | `canceled`（已取消） | `run`, `wait` |
+| `14` | `infra_exhausted`（可用的执行通道或超时恢复机会已耗尽） | `run`, `wait` |
 | `20` | `wait_timeout`（`--timeout` 本地观察超时，任务仍在后台运行） | `wait` |
 | `21` | `not_found`（任务或图 ID 不存在） | `wait`, `status` |
-| `22` | `runtime_unavailable`（配置无效、数据库不可用或服务未就绪） | `wait`, `status` |
+| `22` | 运行时不可用，或 `run` 无法提交请求 | `run`, `wait`, `status` |
+
+### 低风险自动合并与基线
+
+- 简报可用 `"auto_merge":"low_risk"` 或 CLI 的 `--auto-merge-low-risk` 显式启用自动合并。自动合并适用于目标为 `refs/heads/orch/integration` 的独立写任务。至多修改两个文件，新增行和删除行之和不超过 150，且 `allowed_globs` 必须明确覆盖所有变更。重命名检查源和目标路径。安全、鉴权、沙箱、CI、公共 API 或协议路径以及二进制或无法核实统计的变更须人工拍板。
+- 仓库至少配置一项检查。使用 `repo_id` 时，简报须选中仓库配置中的全部检查。所有检查须通过，且合并时在 detached worktree 复验。若触发二审，自动合并要求绑定冻结候选提交的 `pass` 审阅明确包含 `"blockers":[]`。集成引用必须未检出，并通过旧 OID 的 CAS。
+- 成功的收据包含 `auto_merged: true`、实际 `commit_sha`、`diff_stat` 和清理状态。风险门槛或 CAS 阻止自动合并时，收据附上 `auto_merge_block_reason` 并保留任务 worktree。自动合并的 CAS 始终基于任务原始基线。收集待拍板的写任务时，`decision_token` 绑定目标引用的当前 OID。读取目标失败时收集返回错误。若目标再次变化，请重新收集、审阅并显式调用 `task_finalize`；合并会在批准的目标上复验并做 CAS。DAG 的自动合并请求以 `graph_auto_merge_unsupported` 返回，保留图级令牌以供 `task_finalize`。
+- 在为写任务创建 worktree 前，若集成引用是仓库 `HEAD` 的严格祖先，运行时会对未检出的集成引用做 CAS 快进。收据中的 `baseline_status` 报告 `fast_forwarded`、`up_to_date`、`integration_ahead`、`diverged` 或其他基线结果。领先或分叉时从现有集成引用创建 worktree。DAG 的 `base_from` 节点继承父节点候选提交。
+
+### 临时仓库
+
+独立简报可用绝对 `repo_path` 或 `run --repo-path` 指定已有提交的 Git 工作树根目录。简报只可指定 `repo_id` 或 `repo_path` 其中之一。DAG 和 DAG 节点使用注册仓库 ID。
+
+同一 Git 公共目录的目录别名和 linked worktree 共用路径互斥。匹配已注册仓库时应用注册策略及其中的全部检查。`repo_id` 仅接受注册仓库 ID，临时任务应使用 `repo_path`。临时仓库在 SQLite 保存原有的检查配置，新的有效 linked worktree 可更新同一身份的临时根目录，已有任务仍可通过该根目录收集和拍板。
+
+首次临时写任务从 `HEAD` 创建稳定的 `refs/orch/adhoc/<hash>`。临时写任务必须通过 `git diff --check`，覆盖 worker 已提交的变更。检测到根目录的 `Cargo.toml` 时还运行 `cargo test`。`checks: []` 仍会运行这些默认检查。使用 MCP `task_finalize` 和收据令牌可人工合并到临时引用并移除任务 worktree 和任务分支，合并结果保留在临时引用上。
+
+临时只读任务使用独立 worktree。任务结算且 worker 已退出后，运行时自动清理该 worktree 和任务分支。收据与报告仍保存在 `artifact_root`。启动恢复会补做未完成的清理。请将 `artifact_root` 与任务 worktree 目录分开。
+
+### 延迟清理
+
+`cleanup: "remove"` 遇到读租约、文件占用或无法核实 worktree 时，已合并或丢弃的任务及 DAG 可保留 `cleanup_pending`。占用解除后，使用 `orch serve` 启动下一次调度器恢复，再收集最新的清理状态。若 Git 已移除 worktree 登记，重试会核对先前记录的目录身份。身份无法确认时保留 `cleanup_pending`。重试仅处理已请求移除的任务 worktree 和任务分支，已更新的目标引用保持原样。
 
 ### Sol 执行与超时
 
@@ -219,7 +250,7 @@ orch-runtime/
 
 ```powershell
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 

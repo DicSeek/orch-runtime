@@ -83,7 +83,8 @@ policy_version = 1
 fn write_brief(globs: Vec<&str>, second_review: Option<SecondReview>) -> TaskBrief {
     TaskBrief {
         schema_version: SCHEMA_VERSION,
-        repo_id: "demo".to_owned(),
+        repo_id: Some("demo".to_owned()),
+        repo_path: None,
         kind: "implement".to_owned(),
         access: Access::Write,
         objective: "Implement feature".to_owned(),
@@ -97,6 +98,7 @@ fn write_brief(globs: Vec<&str>, second_review: Option<SecondReview>) -> TaskBri
         task_deadline_s: Some(120),
         interaction_policy: None,
         second_review,
+        auto_merge: None,
         request_id: None,
     }
 }
@@ -108,7 +110,8 @@ fn read_brief(
 ) -> TaskBrief {
     TaskBrief {
         schema_version: SCHEMA_VERSION,
-        repo_id: "demo".to_owned(),
+        repo_id: Some("demo".to_owned()),
+        repo_path: None,
         kind: kind.to_owned(),
         access: Access::Read,
         objective: objective.to_owned(),
@@ -122,6 +125,7 @@ fn read_brief(
         task_deadline_s: Some(120),
         interaction_policy: Some(InteractionPolicy::NoPrompt),
         second_review: None,
+        auto_merge: None,
         request_id: None,
     }
 }
@@ -493,6 +497,7 @@ async fn test_2_dag_explicit_review_of_node_reuse() {
         ],
         result_node_ids: vec!["fix".to_owned()],
         graph_deadline_s: Some(300),
+        auto_merge: None,
         request_id: Some("req_graph_review".to_owned()),
     };
 
@@ -1019,6 +1024,7 @@ async fn test_5_cancel_explicit_review_of_node_transitions_parent_to_needs_brain
         ],
         result_node_ids: vec!["fix".to_owned()],
         graph_deadline_s: Some(300),
+        auto_merge: None,
         request_id: Some("req_cancel_review_of".to_owned()),
     };
 

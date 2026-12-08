@@ -76,10 +76,12 @@ impl GemLatchExecutor {
             .worktree_path
             .clone()
             .or_else(|| {
-                self.config
-                    .repos
-                    .get(&req.task.repo_id)
-                    .map(|r| r.root.clone())
+                self.store
+                    .lock()
+                    .ok()?
+                    .resolve_repo_config(&req.task.repo_id)
+                    .ok()
+                    .map(|r| r.root)
             })
             .unwrap_or_else(|| PathBuf::from("."));
 

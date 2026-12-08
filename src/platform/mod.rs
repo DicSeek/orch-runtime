@@ -12,6 +12,95 @@ use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
+pub(crate) fn path_identity(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        let path = path.replace('\\', "/");
+        if let Some(unc) = path.strip_prefix("//?/UNC/") {
+            return format!("//{unc}").to_lowercase();
+        }
+        path.strip_prefix("//?/").unwrap_or(&path).to_lowercase()
+    } else {
+        path.into_owned()
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn directory_identity(path: &Path) -> io::Result<String> {
+    use std::os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+    };
+
+    let directory = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = directory.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular directory",
+        ));
+    }
+    let mut id: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    if unsafe {
+        GetFileInformationByHandleEx(
+            directory.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut id).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(format!(
+        "{:x}:{}:{:x}",
+        id.VolumeSerialNumber,
+        hex::encode(id.FileId.Identifier),
+        metadata.creation_time(),
+    ))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn directory_identity(path: &Path) -> io::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular directory",
+            ));
+        }
+        Ok(format!(
+            "{}:{}:{:?}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.created().ok()
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+fn open_scheduler_log(log_path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+}
+
 #[derive(Debug, Error)]
 pub enum PlatformError {
     #[error("io error: {0}")]
@@ -22,8 +111,10 @@ pub enum PlatformError {
         #[source]
         source: io::Error,
     },
-    #[error("another orch serve instance is already running for {db_path}")]
+    #[error("another orch scheduler is already running for {db_path}")]
     AlreadyRunning { db_path: String },
+    #[error("Windows host job prevents a detached scheduler; start `orch serve` with the same config outside that job")]
+    UnsupportedHostJob,
     #[error("invalid command argument or path: {0}")]
     InvalidArgument(String),
 }
@@ -102,7 +193,7 @@ mod win32 {
         mem::{size_of, zeroed},
         os::windows::{
             ffi::OsStrExt,
-            io::{FromRawHandle, OwnedHandle, RawHandle},
+            io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
         },
         ptr,
         sync::{Arc, Mutex},
@@ -110,8 +201,9 @@ mod win32 {
     };
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, GetLastError, SetHandleInformation, ERROR_ALREADY_EXISTS, FALSE, HANDLE,
-            HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, TRUE,
+            CloseHandle, GetLastError, SetHandleInformation, ERROR_ACCESS_DENIED,
+            ERROR_ALREADY_EXISTS, FALSE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, TRUE,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::SECURITY_ATTRIBUTES,
         Storage::FileSystem::{
@@ -119,16 +211,17 @@ mod win32 {
         },
         System::{
             JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
-                JobObjectExtendedLimitInformation, QueryInformationJobObject,
-                SetInformationJobObject, TerminateJobObject,
+                AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+                JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+                QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
                 JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
             Threading::{
-                CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-                InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
-                UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+                CreateMutexW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
+                GetExitCodeProcess, InitializeProcThreadAttributeList, ResumeThread,
+                TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+                CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW, CREATE_SUSPENDED,
                 CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
                 PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES,
                 STARTUPINFOEXW,
@@ -157,12 +250,13 @@ mod win32 {
     impl SingleInstanceGuard {
         pub fn acquire(db_path: &Path) -> Result<Self, PlatformError> {
             let abs = std::path::absolute(db_path)?;
-            let normalized = abs
-                .components()
-                .collect::<PathBuf>()
-                .to_string_lossy()
-                .replace('\\', "/")
-                .to_lowercase();
+            let canonical = fs::canonicalize(&abs)
+                .or_else(|_| {
+                    let parent = abs.parent().unwrap_or(&abs);
+                    fs::canonicalize(parent).map(|p| p.join(abs.file_name().unwrap_or_default()))
+                })
+                .unwrap_or_else(|_| abs.components().collect());
+            let normalized = path_identity(&canonical);
             let digest = hex::encode(Sha256::digest(normalized.as_bytes()));
             let mutex_name = format!("Local\\OrchRuntime_{digest}");
             let name_w = to_wide_null(OsStr::new(&mutex_name));
@@ -194,6 +288,130 @@ mod win32 {
                 self.handle = ptr::null_mut();
             }
         }
+    }
+
+    pub(crate) struct SchedulerProcess(OwnedHandle);
+
+    impl SchedulerProcess {
+        pub fn try_wait(&mut self) -> io::Result<Option<bool>> {
+            match unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) } {
+                WAIT_TIMEOUT => Ok(None),
+                WAIT_OBJECT_0 => {
+                    let mut code = 0;
+                    if unsafe { GetExitCodeProcess(self.0.as_raw_handle(), &mut code) } == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(Some(code == 0))
+                }
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+    }
+
+    pub(crate) fn spawn_scheduler(
+        config_path: &Path,
+        log_path: &Path,
+    ) -> Result<SchedulerProcess, PlatformError> {
+        let exe = std::env::current_exe()?;
+        let application = to_wide_null(exe.as_os_str());
+        let mut command_line = Vec::new();
+        for arg in [
+            exe.as_os_str(),
+            OsStr::new("scheduler"),
+            OsStr::new("--config"),
+            config_path.as_os_str(),
+        ] {
+            if !command_line.is_empty() {
+                command_line.push(b' ' as u16);
+            }
+            append_quoted_arg(&mut command_line, &arg.to_string_lossy());
+        }
+        command_line.push(0);
+
+        let null = fs::OpenOptions::new().read(true).write(true).open("NUL")?;
+        let log = open_scheduler_log(log_path)?;
+        let mut handles = [null.as_raw_handle(), log.as_raw_handle()];
+        for &handle in &handles {
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+                == 0
+            {
+                return Err(io::Error::last_os_error().into());
+            }
+        }
+        // Restrict inheritance even when the frontend's RPC pipes are inheritable.
+        let attributes = ProcThreadAttrList::with_handle_list(&mut handles)?;
+        let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = null.as_raw_handle();
+        startup.StartupInfo.hStdOutput = null.as_raw_handle();
+        startup.StartupInfo.hStdError = log.as_raw_handle();
+        startup.lpAttributeList = attributes.as_ptr();
+
+        let mut child: PROCESS_INFORMATION = unsafe { zeroed() };
+        let created = unsafe {
+            CreateProcessW(
+                application.as_ptr(),
+                command_line.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                TRUE,
+                CREATE_NO_WINDOW
+                    | EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_BREAKAWAY_FROM_JOB
+                    | CREATE_SUSPENDED,
+                ptr::null(),
+                ptr::null(),
+                &startup.StartupInfo,
+                &mut child,
+            )
+        };
+        if created == 0 {
+            let source = io::Error::last_os_error();
+            if source.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32)
+                && process_in_job(unsafe { GetCurrentProcess() })?
+            {
+                return Err(PlatformError::UnsupportedHostJob);
+            }
+            return Err(PlatformError::Win32 {
+                op: "CreateProcessW (scheduler)",
+                source,
+            });
+        }
+
+        let process = unsafe { OwnedHandle::from_raw_handle(child.hProcess) };
+        let thread = unsafe { OwnedHandle::from_raw_handle(child.hThread) };
+        // In a nested job, breakaway can succeed while a parent job still applies.
+        let started = match process_in_job(process.as_raw_handle()) {
+            Ok(true) => Err(PlatformError::UnsupportedHostJob),
+            Ok(false) if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX => {
+                Err(PlatformError::Win32 {
+                    op: "ResumeThread (scheduler)",
+                    source: io::Error::last_os_error(),
+                })
+            }
+            Ok(false) => Ok(()),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = started {
+            unsafe {
+                TerminateProcess(process.as_raw_handle(), 1);
+                WaitForSingleObject(process.as_raw_handle(), 5_000);
+            }
+            return Err(err);
+        }
+        Ok(SchedulerProcess(process))
+    }
+
+    fn process_in_job(process: HANDLE) -> Result<bool, PlatformError> {
+        let mut in_job = FALSE;
+        if unsafe { IsProcessInJob(process, ptr::null_mut(), &mut in_job) } == 0 {
+            return Err(PlatformError::Win32 {
+                op: "IsProcessInJob",
+                source: io::Error::last_os_error(),
+            });
+        }
+        Ok(in_job != FALSE)
     }
 
     struct JobGuard {
@@ -838,12 +1056,56 @@ mod win32 {
 #[cfg(not(windows))]
 mod non_win {
     use super::*;
+    use std::process::{Child, Command, Stdio};
 
-    pub struct SingleInstanceGuard;
+    pub(crate) struct SchedulerProcess(Child);
+
+    impl SchedulerProcess {
+        pub fn try_wait(&mut self) -> io::Result<Option<bool>> {
+            self.0
+                .try_wait()
+                .map(|status| status.map(|status| status.success()))
+        }
+    }
+
+    pub(crate) fn spawn_scheduler(
+        config_path: &Path,
+        log_path: &Path,
+    ) -> Result<SchedulerProcess, PlatformError> {
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .arg("scheduler")
+            .arg("--config")
+            .arg(config_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(open_scheduler_log(log_path)?);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        Ok(SchedulerProcess(command.spawn()?))
+    }
+
+    pub struct SingleInstanceGuard {
+        _lock: fs::File,
+    }
 
     impl SingleInstanceGuard {
-        pub fn acquire(_db_path: &Path) -> Result<Self, PlatformError> {
-            Ok(Self)
+        pub fn acquire(db_path: &Path) -> Result<Self, PlatformError> {
+            let lock = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(db_path.with_extension("scheduler.lock"))?;
+            match lock.try_lock() {
+                Ok(()) => Ok(Self { _lock: lock }),
+                Err(fs::TryLockError::WouldBlock) => Err(PlatformError::AlreadyRunning {
+                    db_path: db_path.display().to_string(),
+                }),
+                Err(fs::TryLockError::Error(err)) => Err(err.into()),
+            }
         }
     }
 
@@ -871,11 +1133,15 @@ mod non_win {
 pub use win32::{
     has_out_of_tree_reparse_point, run_command_with_timeouts_in_job, SingleInstanceGuard,
 };
+#[cfg(windows)]
+pub(crate) use win32::{spawn_scheduler, SchedulerProcess};
 
 #[cfg(not(windows))]
 pub use non_win::{
     has_out_of_tree_reparse_point, run_command_with_timeouts_in_job, SingleInstanceGuard,
 };
+#[cfg(not(windows))]
+pub(crate) use non_win::{spawn_scheduler, SchedulerProcess};
 
 pub async fn run_command_in_job(
     spec: CommandSpec,

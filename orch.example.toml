@@ -50,6 +50,8 @@ transient_cooldown_s = 120
 
 [repos.orch-pilot]
 root = 'D:\repos\orch-pilot'
+# 独立写任务可用 brief.auto_merge = "low_risk" 或 --auto-merge-low-risk。
+# 自动合并要求目标为下方集成引用，且简报选中并通过本仓库的全部检查。
 target_ref = "refs/heads/orch/integration"
 forbidden_paths = [".git/**", "local-config/**"]
 # 设置后仅注入获准使用此缓存的 Rust 构建和验收子进程。
@@ -58,3 +60,7 @@ forbidden_paths = [".git/**", "local-config/**"]
 [repos.orch-pilot.checks]
 rust_status_test = ["cargo", "test", "--locked", "--test", "status_sort"]
 rust_fmt = ["cargo", "fmt", "--all", "--", "--check"]
+
+# 独立任务也可在 JSON 简报中用绝对 repo_path 代替 repo_id。
+# 已注册仓库沿用其现有策略。其他 Git 工作树默认运行 git diff --check，
+# 检测到 Cargo.toml 时还运行 cargo test，合并目标由 SQLite 持久化。

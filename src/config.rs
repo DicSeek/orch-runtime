@@ -4,7 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::domain::{
@@ -31,11 +32,13 @@ pub enum ConfigError {
     Io(#[from] io::Error),
     #[error("invalid configuration TOML at byte {offset}")]
     Toml { offset: usize },
+    #[error("could not fingerprint effective configuration")]
+    Fingerprint,
     #[error(transparent)]
     Validation(#[from] ValidationError),
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub schema_version: u32,
@@ -48,7 +51,7 @@ pub struct Config {
     pub repos: BTreeMap<String, RepoConfig>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
     pub db_path: PathBuf,
@@ -70,7 +73,7 @@ pub struct RuntimeConfig {
     pub path_conflict_policy: PathConflictPolicy,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PathConflictPolicy {
     Serialize,
@@ -113,14 +116,14 @@ impl RuntimeConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkersConfig {
     pub hydrogen: HydrogenConfig,
     pub sol: SolConfig,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HydrogenConfig {
     pub gemlatch_bin: Option<PathBuf>,
@@ -131,7 +134,7 @@ pub struct HydrogenConfig {
     pub max_parallel: u32,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SolConfig {
     #[serde(default = "detect_codex_bin")]
@@ -212,7 +215,7 @@ impl SolConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BreakerConfig {
     pub payment_cooldown_s: u64,
@@ -232,7 +235,7 @@ impl Default for BreakerConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoConfig {
     pub root: PathBuf,
@@ -244,6 +247,29 @@ pub struct RepoConfig {
     pub cargo_target_dir: Option<PathBuf>,
     #[serde(default)]
     pub checks: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct ConfigurationOwner {
+    pub source: String,
+    pub fingerprint: String,
+}
+
+impl ConfigurationOwner {
+    pub fn load(path: &Path) -> Result<(Config, Self), ConfigError> {
+        let source = crate::platform::path_identity(&fs::canonicalize(path)?);
+        let config = Config::load(path)?;
+        // Config contains environment variable names, never their values.
+        let effective = serde_json::to_vec(&config).map_err(|_| ConfigError::Fingerprint)?;
+        let fingerprint = hex::encode(Sha256::digest(effective));
+        Ok((
+            config,
+            Self {
+                source,
+                fingerprint,
+            },
+        ))
+    }
 }
 
 impl Config {

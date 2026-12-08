@@ -1054,7 +1054,8 @@ target_ref = "refs/heads/main"
     for i in 0..4 {
         let brief = TaskBrief {
             schema_version: SCHEMA_VERSION,
-            repo_id: "demo".to_owned(),
+            repo_id: Some("demo".to_owned()),
+            repo_path: None,
             kind: if i < 2 { "fix" } else { "recon" }.to_owned(),
             access: if i < 2 { Access::Write } else { Access::Read },
             objective: format!("task {i}"),
@@ -1072,6 +1073,7 @@ target_ref = "refs/heads/main"
             task_deadline_s: Some(120),
             interaction_policy: Some(InteractionPolicy::NoPrompt),
             second_review: None,
+            auto_merge: None,
             request_id: None,
         };
         let enq = store
@@ -1292,7 +1294,8 @@ target_ref = "refs/heads/main"
     let defaults = cfg.runtime.task_defaults();
     let make_brief = |idx: usize| TaskBrief {
         schema_version: SCHEMA_VERSION,
-        repo_id: "demo".to_owned(),
+        repo_id: Some("demo".to_owned()),
+        repo_path: None,
         kind: "fix".to_owned(),
         access: Access::Write,
         objective: format!("downgrade filter test {idx}"),
@@ -1306,6 +1309,7 @@ target_ref = "refs/heads/main"
         task_deadline_s: Some(120),
         interaction_policy: Some(InteractionPolicy::NoPrompt),
         second_review: None,
+        auto_merge: None,
         request_id: None,
     };
 

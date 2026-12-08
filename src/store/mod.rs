@@ -1,4 +1,9 @@
+mod phase2;
+mod submission_requests;
 mod terminal_events;
+use self::phase2::{
+    persist_configuration, repo_reservations, require_client_online, validate_configuration,
+};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,7 +20,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    config::{BreakerConfig, Config, PathConflictPolicy},
+    config::{BreakerConfig, Config, ConfigurationOwner, PathConflictPolicy},
     domain::{
         aggregate_graph_execution_state, Acceptance, Access, CleanupState, DiffSummary,
         ExecutionState, FailureClass, FinalizeAction, FinalizeState, GraphSpec, Receipt,
@@ -28,6 +33,7 @@ use crate::{
     },
 };
 
+use self::submission_requests::{replay_graph_request, replay_task_request};
 use self::terminal_events::TerminalEventLog;
 
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
@@ -35,6 +41,10 @@ const MIGRATION_0002: &str = include_str!("../../migrations/0002_m2_dag.sql");
 const MIGRATION_0003: &str = include_str!("../../migrations/0003_m2_breaker.sql");
 const MIGRATION_0004: &str = include_str!("../../migrations/0004_phase1_execution.sql");
 const MIGRATION_0005: &str = include_str!("../../migrations/0005_validation_events.sql");
+const MIGRATION_0006: &str = include_str!("../../migrations/0006_phase2.sql");
+const MIGRATION_0007: &str = include_str!("../../migrations/0007_configuration_owner.sql");
+pub(crate) use phase2::AutoMergeState;
+pub(crate) use phase2::GRAPH_AUTO_MERGE_BLOCK;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -66,8 +76,14 @@ pub enum StoreError {
     },
     #[error("unknown repository: {0}")]
     UnknownRepo(String),
+    #[error("invalid repository: {0}")]
+    InvalidRepository(String),
     #[error("store is open in read-only mode")]
     ReadOnly,
+    #[error("scheduler is not online")]
+    SchedulerOffline,
+    #[error("{0}")]
+    ConfigurationMismatch(&'static str),
     #[error("corrupt stored value in {field}: {detail}")]
     CorruptData { field: &'static str, detail: String },
     #[error("path conflict with {conflicting_id} on {overlap_rule}")]
@@ -305,6 +321,7 @@ pub struct FinalizationRecord {
     pub phase: String,
     pub cleanup_state: CleanupState,
     pub reason_code: Option<String>,
+    pub remove_requested: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -425,6 +442,7 @@ pub struct ReviewRunRecord {
     pub input_digest: String,
     pub reviewer: Worker,
     pub verdict: String,
+    pub blockers_clear: bool,
     pub deadline_at: DateTime<Utc>,
     pub evidence_artifact_id: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -494,6 +512,7 @@ pub struct Store {
     conn: Connection,
     readonly: bool,
     terminal_events: Option<TerminalEventLog>,
+    client_configuration: Option<ConfigurationOwner>,
 }
 
 impl Store {
@@ -504,15 +523,16 @@ impl Store {
         }
         let mut conn = Connection::open(path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;",
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;",
         )?;
         apply_migrations(&mut conn)?;
         Ok(Self {
             conn,
             readonly: false,
             terminal_events: Some(TerminalEventLog::new(path.with_file_name("events.jsonl"))),
+            client_configuration: None,
         })
     }
 
@@ -528,6 +548,7 @@ impl Store {
             conn,
             readonly: true,
             terminal_events: None,
+            client_configuration: None,
         })
     }
 
@@ -544,41 +565,55 @@ impl Store {
     }
 
     pub fn sync_repos(&mut self, config: &Config) -> Result<usize, StoreError> {
+        self.sync_repos_with_identities(config, &BTreeMap::new(), None)
+    }
+
+    pub(crate) fn sync_repos_with_identities(
+        &mut self,
+        config: &Config,
+        identities: &BTreeMap<String, String>,
+        owner: Option<&ConfigurationOwner>,
+    ) -> Result<usize, StoreError> {
         self.ensure_writable()?;
         let now = format_utc(Utc::now());
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(owner) = owner {
+            validate_configuration(&tx, config, owner)?;
+            persist_configuration(&tx, owner, &now)?;
+        }
+        tx.execute(
+            "UPDATE repos SET active = 0 WHERE is_adhoc = 0 AND active = 1",
+            [],
+        )?;
         let mut count = 0;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO repos (id, root, target_ref, policy_version, config_json, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO repos (id, root, target_ref, policy_version, config_json, updated_at, git_identity)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(id) DO UPDATE SET
                     root = excluded.root,
                     target_ref = excluded.target_ref,
                     policy_version = excluded.policy_version,
                     config_json = excluded.config_json,
+                    git_identity = COALESCE(
+                        excluded.git_identity,
+                        CASE WHEN repos.root = excluded.root THEN repos.git_identity END
+                    ),
+                    is_adhoc = 0,
+                    active = 1,
                     updated_at = excluded.updated_at",
             )?;
             for (repo_id, repo) in &config.repos {
-                let root_str = repo.root.to_string_lossy().into_owned();
-                let cfg_json = serde_json::json!({
-                    "root": root_str,
-                    "target_ref": repo.target_ref,
-                    "policy_version": repo.policy_version,
-                    "forbidden_paths": repo.forbidden_paths,
-                    "cargo_target_dir": repo.cargo_target_dir,
-                    "checks": repo.checks,
-                })
-                .to_string();
                 stmt.execute(params![
                     repo_id,
-                    root_str,
+                    repo.root.to_string_lossy(),
                     repo.target_ref,
                     repo.policy_version,
-                    cfg_json,
-                    now
+                    serde_json::to_string(repo)?,
+                    now,
+                    identities.get(repo_id),
                 ])?;
                 count += 1;
             }
@@ -614,6 +649,24 @@ impl Store {
         defaults: TaskDefaults,
         policy: PathConflictPolicy,
     ) -> Result<EnqueueOutcome, StoreError> {
+        brief.validate_with_defaults(defaults)?;
+        let repo_id = brief.repo_id.as_deref().ok_or_else(|| {
+            ValidationError::new("repo_path", "requires repository resolution before enqueue")
+        })?;
+        self.enqueue_task_with_repo(tool, request_id, brief, base_oid, repo_id, defaults, policy)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_task_with_repo(
+        &mut self,
+        tool: &str,
+        request_id: &str,
+        brief: &TaskBrief,
+        base_oid: &str,
+        repo_id: &str,
+        defaults: TaskDefaults,
+        policy: PathConflictPolicy,
+    ) -> Result<EnqueueOutcome, StoreError> {
         self.ensure_writable()?;
         let resolved_brief = brief.with_defaults(defaults)?;
         let brief_json = serde_json::to_string(&resolved_brief)?;
@@ -622,43 +675,33 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<(String, String)> = tx
+        require_client_online(&tx, self.client_configuration.as_ref())?;
+        let repo: Option<(bool, bool)> = tx
             .query_row(
-                "SELECT payload_sha256, receipt_json FROM requests WHERE tool = ?1 AND request_id = ?2",
-                params![tool, request_id],
+                "SELECT is_adhoc, active FROM repos WHERE id = ?1",
+                [repo_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-
-        if let Some((stored_sha, receipt_json)) = existing {
-            if stored_sha == payload_sha256 {
-                let receipt: Receipt = serde_json::from_str(&receipt_json)?;
-                tx.commit()?;
-                return Ok(EnqueueOutcome {
-                    receipt,
-                    replayed: true,
-                });
-            }
-            return Err(StoreError::IdempotencyConflict {
-                tool: tool.to_owned(),
-                request_id: request_id.to_owned(),
+        // Public repository IDs have never been a way to select an ad-hoc policy.
+        if brief.repo_path.is_none() && repo.is_some_and(|(adhoc, _)| adhoc) {
+            return Err(StoreError::UnknownRepo(repo_id.to_owned()));
+        }
+        if let Some(receipt_json) = replay_task_request(&tx, tool, request_id, brief, base_oid)? {
+            let receipt = serde_json::from_str(&receipt_json)?;
+            tx.commit()?;
+            return Ok(EnqueueOutcome {
+                receipt,
+                replayed: true,
             });
         }
-
-        let repo_exists: Option<String> = tx
-            .query_row(
-                "SELECT id FROM repos WHERE id = ?1",
-                params![resolved_brief.repo_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if repo_exists.is_none() {
-            return Err(StoreError::UnknownRepo(resolved_brief.repo_id));
+        if !repo.is_some_and(|(_, active)| active) {
+            return Err(StoreError::UnknownRepo(repo_id.to_owned()));
         }
 
         if policy == PathConflictPolicy::Reject && resolved_brief.access == Access::Write {
             let new_proj = project_allowed_globs(&resolved_brief.allowed_globs);
-            check_repo_write_conflicts_tx(&tx, &resolved_brief.repo_id, &new_proj)?;
+            check_repo_write_conflicts_tx(&tx, repo_id, &new_proj)?;
         }
 
         let now = Utc::now();
@@ -679,15 +722,16 @@ impl Store {
             "INSERT INTO tasks (
                 id, repo_id, graph_id, node_id, brief_json, base_oid, candidate_oid,
                 execution_state, finalize_state, cleanup_state, reason_code, deadline_at,
-                quality_repairs, revision, created_at, updated_at
-             ) VALUES (?1, ?2, NULL, NULL, ?3, ?4, NULL, 'queued', 'pending', 'none', 'queued', ?5, 0, 0, ?6, ?6)",
+                quality_repairs, revision, created_at, updated_at, auto_merge_state
+             ) VALUES (?1, ?2, NULL, NULL, ?3, ?4, NULL, 'queued', 'pending', 'none', 'queued', ?5, 0, 0, ?6, ?6, ?7)",
             params![
                 task_id,
-                resolved_brief.repo_id,
+                repo_id,
                 brief_json,
                 base_oid,
                 deadline_str,
-                now_str
+                now_str,
+                resolved_brief.auto_merge.map(|_| "pending"),
             ],
         )?;
 
@@ -696,8 +740,7 @@ impl Store {
              VALUES ('task', ?1, 'task_enqueued', ?2, ?3)",
             params![
                 task_id,
-                serde_json::json!({ "repo_id": resolved_brief.repo_id, "base_oid": base_oid })
-                    .to_string(),
+                serde_json::json!({ "repo_id": repo_id, "base_oid": base_oid }).to_string(),
                 now_str
             ],
         )?;
@@ -712,6 +755,7 @@ impl Store {
             event_seq,
             acceptance: Acceptance::NotRun,
             decision_token: None,
+            merge: Default::default(),
             worker: None,
             quality_repairs: None,
             checks: BTreeMap::new(),
@@ -2598,6 +2642,15 @@ impl Store {
         &mut self,
         record: &NewFinalizationRecord,
     ) -> Result<String, StoreError> {
+        self.begin_task_finalization(record, false, false)
+    }
+
+    pub(crate) fn begin_task_finalization(
+        &mut self,
+        record: &NewFinalizationRecord,
+        automatic: bool,
+        remove_requested: bool,
+    ) -> Result<String, StoreError> {
         self.ensure_writable()?;
         let now_str = format_utc(Utc::now());
         let fin_id = format!("fin_{}", Uuid::new_v4().simple());
@@ -2608,8 +2661,9 @@ impl Store {
             FinalizeAction::Merge => tx.execute(
                 "UPDATE tasks
                  SET finalize_state = ?1, updated_at = ?2
-                 WHERE id = ?3 AND finalize_state = 'pending' AND execution_state = 'ready'",
-                params![record.phase, now_str, record.task_id],
+                 WHERE id = ?3 AND finalize_state = 'pending' AND execution_state = 'ready'
+                   AND COALESCE(auto_merge_state = 'pending', 0) = ?4",
+                params![record.phase, now_str, record.task_id, automatic],
             )?,
             FinalizeAction::Discard => tx.execute(
                 "UPDATE tasks
@@ -2625,8 +2679,8 @@ impl Store {
             });
         }
         tx.execute(
-            "INSERT INTO finalizations (id, object_type, object_id, approved_digest, action, target_ref, old_oid, new_oid, phase, cleanup_state, reason_code, created_at, updated_at)
-             VALUES (?1, 'task', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            "INSERT INTO finalizations (id, object_type, object_id, approved_digest, action, target_ref, old_oid, new_oid, phase, cleanup_state, reason_code, created_at, updated_at, remove_requested)
+             VALUES (?1, 'task', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)",
             params![
                 fin_id,
                 record.task_id,
@@ -2638,7 +2692,8 @@ impl Store {
                 record.phase,
                 record.cleanup_state.as_str(),
                 record.reason_code,
-                now_str
+                now_str,
+                remove_requested,
             ],
         )?;
         tx.commit()?;
@@ -2694,9 +2749,16 @@ impl Store {
             "UPDATE tasks
              SET finalize_state = ?1,
                  cleanup_state = ?2,
-                 updated_at = ?3
+                 updated_at = ?3,
+                 auto_merge_block_reason = CASE
+                     WHEN auto_merge_state = 'pending' AND execution_state = 'ready' AND ?1 = 'pending'
+                     THEN ?5 ELSE auto_merge_block_reason END,
+                 auto_merge_state = CASE
+                     WHEN auto_merge_state = 'pending' AND execution_state = 'ready' THEN
+                         CASE ?1 WHEN 'merged' THEN 'merged' WHEN 'pending' THEN 'blocked' ELSE auto_merge_state END
+                     ELSE auto_merge_state END
              WHERE id = ?4",
-            params![to_finalize.as_str(), to_cleanup.as_str(), now_str, task_id],
+            params![to_finalize.as_str(), to_cleanup.as_str(), now_str, task_id, reason_code],
         )?;
         if matches!(
             to_finalize,
@@ -2728,7 +2790,7 @@ impl Store {
 
     pub fn list_merging_finalizations(&self) -> Result<Vec<FinalizationRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, object_id, approved_digest, action, target_ref, old_oid, new_oid, phase, cleanup_state, reason_code
+            "SELECT id, object_id, approved_digest, action, target_ref, old_oid, new_oid, phase, cleanup_state, reason_code, remove_requested
              FROM finalizations
              WHERE object_type = 'task' AND phase = 'merging'
              ORDER BY created_at ASC, rowid ASC",
@@ -2745,6 +2807,7 @@ impl Store {
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, bool>(10)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -2760,6 +2823,7 @@ impl Store {
                 phase,
                 clean_str,
                 reason_code,
+                remove_requested,
             ) = row?;
             let action = match action_str.as_str() {
                 "merge" => FinalizeAction::Merge,
@@ -2782,6 +2846,7 @@ impl Store {
                 phase,
                 cleanup_state: parse_cleanup_state(&clean_str)?,
                 reason_code,
+                remove_requested,
             });
         }
         Ok(out)
@@ -2789,7 +2854,7 @@ impl Store {
 
     pub fn list_merging_graph_finalizations(&self) -> Result<Vec<FinalizationRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, object_id, approved_digest, action, target_ref, old_oid, new_oid, phase, cleanup_state, reason_code
+            "SELECT id, object_id, approved_digest, action, target_ref, old_oid, new_oid, phase, cleanup_state, reason_code, remove_requested
              FROM finalizations
              WHERE object_type = 'graph' AND phase = 'merging'
              ORDER BY created_at ASC, rowid ASC",
@@ -2806,6 +2871,7 @@ impl Store {
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, bool>(10)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -2821,6 +2887,7 @@ impl Store {
                 phase,
                 clean_str,
                 reason_code,
+                remove_requested,
             ) = row?;
             let action = match action_str.as_str() {
                 "merge" => FinalizeAction::Merge,
@@ -2843,6 +2910,7 @@ impl Store {
                 phase,
                 cleanup_state: parse_cleanup_state(&clean_str)?,
                 reason_code,
+                remove_requested,
             });
         }
         Ok(out)
@@ -2855,6 +2923,7 @@ impl Store {
         action: FinalizeAction,
         target_ref: &str,
         old_oid: &str,
+        remove_requested: bool,
     ) -> Result<String, StoreError> {
         self.ensure_writable()?;
         let now_str = format_utc(Utc::now());
@@ -2887,8 +2956,8 @@ impl Store {
             });
         }
         tx.execute(
-            "INSERT INTO finalizations (id, object_type, object_id, approved_digest, action, target_ref, old_oid, new_oid, phase, cleanup_state, reason_code, created_at, updated_at)
-             VALUES (?1, 'graph', ?2, ?3, ?4, ?5, ?6, NULL, ?7, 'none', ?7, ?8, ?8)",
+            "INSERT INTO finalizations (id, object_type, object_id, approved_digest, action, target_ref, old_oid, new_oid, phase, cleanup_state, reason_code, created_at, updated_at, remove_requested)
+             VALUES (?1, 'graph', ?2, ?3, ?4, ?5, ?6, NULL, ?7, 'none', ?7, ?8, ?8, ?9)",
             params![
                 fin_id,
                 graph_id,
@@ -2897,7 +2966,8 @@ impl Store {
                 target_ref,
                 old_oid,
                 phase.as_str(),
-                now_str
+                now_str,
+                remove_requested,
             ],
         )?;
         tx.commit()?;
@@ -3167,31 +3237,11 @@ impl Store {
         now_utc: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         self.ensure_writable()?;
-        let now_str = format_utc(now_utc);
-        let value = serde_json::to_string(&HeartbeatState {
-            status: status.to_owned(),
-            updated_at: now_utc,
-        })?;
-        self.conn.execute(
-            "INSERT INTO runtime_state (key, value, updated_at)
-             VALUES ('scheduler_heartbeat', ?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            params![value, now_str],
-        )?;
-        Ok(())
+        phase2::write_heartbeat(&self.conn, status, now_utc)
     }
 
     pub fn get_heartbeat(&self) -> Result<Option<HeartbeatState>, StoreError> {
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM runtime_state WHERE key = 'scheduler_heartbeat'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        raw.map(|s| serde_json::from_str(&s).map_err(StoreError::from))
-            .transpose()
+        phase2::read_heartbeat(&self.conn)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3232,41 +3282,24 @@ impl Store {
             });
         }
 
-        let canonical = serde_json::to_vec(graph_spec)?;
-        let mut hasher = Sha256::new();
-        for part in [tool.as_bytes(), &canonical, default_base_oid.as_bytes()] {
-            hasher.update((part.len() as u64).to_be_bytes());
-            hasher.update(part);
-        }
-        let payload_sha256 = hex::encode(hasher.finalize());
+        let payload_sha256 = hash_request_payload(tool, graph_spec, default_base_oid)?;
 
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<(String, String)> = tx
-            .query_row(
-                "SELECT payload_sha256, receipt_json FROM requests WHERE tool = ?1 AND request_id = ?2",
-                params![tool, request_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-
-        if let Some((stored_sha, receipt_json)) = existing {
-            if stored_sha == payload_sha256 {
-                let mut outcome: GraphEnqueueOutcome = serde_json::from_str(&receipt_json)?;
-                outcome.deduplicated = true;
-                tx.commit()?;
-                return Ok(outcome);
-            }
-            return Err(StoreError::IdempotencyConflict {
-                tool: tool.to_owned(),
-                request_id: request_id.to_owned(),
-            });
+        require_client_online(&tx, self.client_configuration.as_ref())?;
+        if let Some(receipt_json) =
+            replay_graph_request(&tx, tool, request_id, graph_spec, default_base_oid)?
+        {
+            let mut outcome: GraphEnqueueOutcome = serde_json::from_str(&receipt_json)?;
+            outcome.deduplicated = true;
+            tx.commit()?;
+            return Ok(outcome);
         }
 
         let repo_exists: Option<String> = tx
             .query_row(
-                "SELECT id FROM repos WHERE id = ?1",
+                "SELECT id FROM repos WHERE id = ?1 AND is_adhoc = 0 AND active = 1",
                 params![graph_spec.repo_id],
                 |row| row.get(0),
             )
@@ -3303,18 +3336,24 @@ impl Store {
 
         let graph_id = format!("g_{}", Uuid::new_v4().simple());
         let result_node_ids_json = serde_json::to_string(&graph_spec.result_node_ids)?;
+        let auto_merge_requested = graph_spec.auto_merge.is_some()
+            || graph_spec
+                .nodes
+                .iter()
+                .any(|n| n.brief.auto_merge.is_some());
 
         tx.execute(
             "INSERT INTO graphs (
                 id, repo_id, result_node_ids_json, execution_state, finalize_state,
-                reason_code, deadline_at, revision, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, 'queued', 'pending', 'queued', ?4, 0, ?5, ?5)",
+                reason_code, deadline_at, revision, created_at, updated_at, auto_merge_requested
+             ) VALUES (?1, ?2, ?3, 'queued', 'pending', 'queued', ?4, 0, ?5, ?5, ?6)",
             params![
                 graph_id,
                 graph_spec.repo_id,
                 result_node_ids_json,
                 graph_deadline_str,
-                now_str
+                now_str,
+                auto_merge_requested,
             ],
         )?;
 
@@ -3700,21 +3739,8 @@ impl Store {
                         continue;
                     }
                     let projections = project_allowed_globs(&brief.allowed_globs);
-                    let mut existing_res = Vec::new();
-                    {
-                        let mut stmt = tx.prepare(
-                            "SELECT normalized_path, task_id FROM path_reservations WHERE repo_id = ?1",
-                        )?;
-                        let rows = stmt.query_map(params![repo_id], |r| {
-                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                        })?;
-                        for row in rows {
-                            existing_res.push(row?);
-                        }
-                    }
-
                     let mut blocked = false;
-                    for (reserved_path, holder_task_id) in existing_res {
+                    for (reserved_path, holder_task_id) in repo_reservations(&tx, &repo_id)? {
                         let holder_proj = [projection_from_reserved(&reserved_path)];
                         if find_overlapping_projection(&projections, &holder_proj).is_some() {
                             if graph_id_opt.is_some()
@@ -4270,42 +4296,33 @@ impl Store {
     }
 
     pub fn has_active_read_leases(&self, task_id: &str) -> Result<bool, StoreError> {
-        let wt_leases: i64 = self
-            .conn
-            .query_row(
-                "SELECT COALESCE(SUM(read_refcount), 0) FROM worktrees WHERE task_id = ?1",
-                params![task_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let wt_leases: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(read_refcount), 0) FROM worktrees WHERE task_id = ?1",
+            params![task_id],
+            |r| r.get(0),
+        )?;
         if wt_leases > 0 {
             return Ok(true);
         }
 
-        let art_leases: i64 = self
-            .conn
-            .query_row(
-                "SELECT COALESCE(SUM(read_lease_count), 0) FROM artifacts WHERE task_id = ?1",
-                params![task_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let art_leases: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(read_lease_count), 0) FROM artifacts WHERE task_id = ?1",
+            params![task_id],
+            |r| r.get(0),
+        )?;
         if art_leases > 0 {
             return Ok(true);
         }
 
-        let active_downstream: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*)
+        let active_downstream: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
                  FROM graph_edges ge
                  JOIN tasks down ON down.id = ge.to_task_id
                  WHERE ge.from_task_id = ?1
                    AND down.execution_state IN ('queued', 'running', 'verifying', 'reviewing')",
-                params![task_id],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+            params![task_id],
+            |r| r.get(0),
+        )?;
         Ok(active_downstream > 0)
     }
 
@@ -4358,10 +4375,11 @@ impl Store {
             String,
             Option<String>,
             String,
+            bool,
         )> = self
             .conn
             .query_row(
-                "SELECT id, task_id, candidate_oid, input_digest, reviewer, verdict, deadline_at, evidence_artifact_id, created_at
+                "SELECT id, task_id, candidate_oid, input_digest, reviewer, verdict, deadline_at, evidence_artifact_id, created_at, blockers_clear
                  FROM review_runs
                  WHERE task_id = ?1
                  ORDER BY created_at DESC, rowid DESC
@@ -4378,6 +4396,7 @@ impl Store {
                         r.get(6)?,
                         r.get(7)?,
                         r.get(8)?,
+                        r.get(9)?,
                     ))
                 },
             )
@@ -4393,6 +4412,7 @@ impl Store {
                 deadline_str,
                 evidence_artifact_id,
                 created_str,
+                blockers_clear,
             )| {
                 let reviewer = parse_worker(&reviewer_str)?;
                 Ok(ReviewRunRecord {
@@ -4402,6 +4422,7 @@ impl Store {
                     input_digest,
                     reviewer,
                     verdict,
+                    blockers_clear,
                     deadline_at: parse_utc(&deadline_str, "review_runs.deadline_at")?,
                     evidence_artifact_id,
                     created_at: parse_utc(&created_str, "review_runs.created_at")?,
@@ -4842,18 +4863,7 @@ fn check_repo_write_conflicts_tx(
     repo_id: &str,
     new_proj: &[PathProjection],
 ) -> Result<(), StoreError> {
-    let mut reserved = Vec::new();
-    {
-        let mut stmt = tx
-            .prepare("SELECT normalized_path, task_id FROM path_reservations WHERE repo_id = ?1")?;
-        let rows = stmt.query_map(params![repo_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            reserved.push(row?);
-        }
-    }
-    for (norm_path, holder_task_id) in reserved {
+    for (norm_path, holder_task_id) in repo_reservations(tx, repo_id)? {
         let holder_proj = [projection_from_reserved(&norm_path)];
         if let Some((pa, pb)) = find_overlapping_projection(new_proj, &holder_proj) {
             return Err(StoreError::PathConflict {
@@ -4866,7 +4876,11 @@ fn check_repo_write_conflicts_tx(
     let mut queued = Vec::new();
     {
         let mut stmt = tx.prepare(
-            "SELECT id, brief_json FROM tasks WHERE repo_id = ?1 AND execution_state = 'queued'",
+            "SELECT t.id, t.brief_json FROM tasks t
+             JOIN repos r ON r.id = t.repo_id
+             JOIN repos requested ON requested.id = ?1
+             WHERE (r.id = requested.id OR r.git_identity = requested.git_identity)
+               AND t.execution_state = 'queued'",
         )?;
         let rows = stmt.query_map(params![repo_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -4971,75 +4985,35 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
         tx.commit()?;
     }
 
-    let applied_v2: Option<i64> = conn
-        .query_row(
-            "SELECT version FROM schema_migrations WHERE version = 2",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if applied_v2.is_none() {
-        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
-        let res = (|| -> Result<(), StoreError> {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute_batch(MIGRATION_0002)?;
-            tx.execute(
-                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (2, '0002_m2_dag', ?1)",
-                params![format_utc(Utc::now())],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })();
-        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
-        res?;
-    }
-
-    let applied_v3: Option<i64> = conn
-        .query_row(
-            "SELECT version FROM schema_migrations WHERE version = 3",
-            [],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if applied_v3.is_none() {
+    // Migration 2 rebuilds tables referenced by foreign keys. Inspect and apply
+    // migrations inside the same writer transaction so concurrent openers agree.
+    conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(MIGRATION_0003)?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (3, '0003_m2_breaker', ?1)",
-            params![format_utc(Utc::now())],
-        )?;
+        for (version, name, sql) in [
+            (2, "0002_m2_dag", MIGRATION_0002),
+            (3, "0003_m2_breaker", MIGRATION_0003),
+            (4, "0004_phase1_execution", MIGRATION_0004),
+            (5, "0005_validation_events", MIGRATION_0005),
+            (6, "0006_phase2", MIGRATION_0006),
+            (7, "0007_configuration_owner", MIGRATION_0007),
+        ] {
+            let applied: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?1)",
+                params![version],
+                |r| r.get(0),
+            )?;
+            if !applied {
+                tx.execute_batch(sql)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    params![version, name, format_utc(Utc::now())],
+                )?;
+            }
+        }
         tx.commit()?;
     }
-
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let applied_v4: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 4)",
-        [],
-        |r| r.get(0),
-    )?;
-    if !applied_v4 {
-        tx.execute_batch(MIGRATION_0004)?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (4, '0004_phase1_execution', ?1)",
-            params![format_utc(Utc::now())],
-        )?;
-    }
-    tx.commit()?;
-
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let applied_v5: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 5)",
-        [],
-        |r| r.get(0),
-    )?;
-    if !applied_v5 {
-        tx.execute_batch(MIGRATION_0005)?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (5, '0005_validation_events', ?1)",
-            params![format_utc(Utc::now())],
-        )?;
-    }
-    tx.commit()?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     Ok(())
 }
 
@@ -5202,12 +5176,12 @@ fn read_check_runs(
 
 fn hash_request_payload(
     tool: &str,
-    brief: &TaskBrief,
+    payload: &impl Serialize,
     base_oid: &str,
 ) -> Result<String, StoreError> {
-    let canonical_brief = serde_json::to_vec(brief)?;
+    let canonical = serde_json::to_vec(payload)?;
     let mut hasher = Sha256::new();
-    for part in [tool.as_bytes(), &canonical_brief, base_oid.as_bytes()] {
+    for part in [tool.as_bytes(), &canonical, base_oid.as_bytes()] {
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part);
     }

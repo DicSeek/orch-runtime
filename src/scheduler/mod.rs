@@ -1,3 +1,4 @@
+mod auto_merge;
 pub mod path_mutex;
 
 use std::{
@@ -208,6 +209,21 @@ pub trait FinalizeHandler: Send + Sync {
         target_ref: &'a str,
         target_oid: &'a str,
     ) -> BoxFuture<'a, FinalizeOutcome>;
+
+    fn auto_merge<'a>(
+        &'a self,
+        task: &'a TaskRecord,
+        _target_oid: &'a str,
+    ) -> BoxFuture<'a, FinalizeOutcome> {
+        Box::pin(async {
+            FinalizeOutcome {
+                success: false,
+                new_oid: None,
+                cleanup_state: task.cleanup_state,
+                reason_code: "automatic_finalizer_unavailable".to_owned(),
+            }
+        })
+    }
 
     fn finalize_graph<'a>(
         &'a self,
@@ -722,7 +738,16 @@ impl Scheduler {
 
     pub async fn run(&self, shutdown: CancellationToken) -> Result<(), StoreError> {
         let _ = self.recover_on_startup()?;
-        let poll_interval = Duration::from_millis(self.config.runtime.wait_interval_ms.max(50));
+        self.run_online(shutdown, None).await
+    }
+
+    pub(crate) async fn run_online(
+        &self,
+        shutdown: CancellationToken,
+        idle_timeout: Option<Duration>,
+    ) -> Result<(), StoreError> {
+        let poll_interval =
+            Duration::from_millis(self.config.runtime.wait_interval_ms.clamp(50, 500));
         let defaults = self.config.runtime.task_defaults();
         let sol_limit = self.config.runtime.sol_max_parallel.max(1) as usize;
         let hyd_limit = self.config.workers.hydrogen.max_parallel.max(1) as usize;
@@ -730,6 +755,7 @@ impl Scheduler {
         let mut in_flight: JoinSet<(String, Worker)> = JoinSet::new();
         let mut active_sol: usize = 0;
         let mut active_hyd: usize = 0;
+        let mut idle_since: Option<Instant> = None;
 
         loop {
             while let Some(res) = in_flight.try_join_next() {
@@ -750,6 +776,16 @@ impl Scheduler {
             let (expired_running, claimed) = {
                 let mut store = self.store.lock().expect("store lock");
                 let now = self.now_utc();
+                if let Some(timeout) = idle_timeout {
+                    if in_flight.is_empty() && !store.runtime_has_work()? {
+                        let since = idle_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= timeout && store.stop_if_idle()? {
+                            break;
+                        }
+                    } else {
+                        idle_since = None;
+                    }
+                }
                 let _ = store.set_heartbeat("running", now);
                 let expired = store.timeout_expired_graphs(now)?;
                 let claimed = if sol_free > 0 || hyd_free > 0 {
@@ -847,6 +883,9 @@ impl Scheduler {
     ) -> Result<(), StoreError> {
         let task_id = initial_task.id.clone();
         let graph_id = initial_task.graph_id.clone();
+        let isolated_read = self.manage_git_worktrees
+            && initial_task.brief.access == Access::Read
+            && initial_task.brief.repo_path.is_some();
         let remaining = self.remaining_until_opt(initial_task.deadline_at);
         if remaining.is_zero() {
             let mut store = self.store.lock().expect("store lock");
@@ -879,11 +918,33 @@ impl Scheduler {
             .expect("active_cancels lock")
             .remove(&task_id);
 
+        if isolated_read {
+            let cleanup_needed = {
+                let store = self.store.lock().expect("store lock");
+                store.needs_adhoc_read_cleanup(&store.get_task_record(&task_id)?)?
+            };
+            if cleanup_needed {
+                // The worker, its subprocesses and its leases have settled.
+                let state =
+                    git::cleanup_task_worktree_guarded(&self.store, &self.config, &task_id).await;
+                self.store
+                    .lock()
+                    .expect("store lock")
+                    .record_task_cleanup(&task_id, state)?;
+            }
+        }
+
         if let Some(gid) = &graph_id {
             let mut store = self.store.lock().expect("store lock");
             self.reconcile_failed_review_of_parents(&mut store, gid, &task_id)?;
             let _ = store.propagate_skipped_dependents(gid)?;
             let _ = store.refresh_graph_state(gid)?;
+        } else if let Err(err) = self.settle_auto_merge(&task_id).await {
+            tracing::error!(%err, %task_id, "automatic finalization failed");
+            self.store
+                .lock()
+                .expect("store lock")
+                .block_auto_merge(&task_id, "auto_merge_evaluation_failed")?;
         }
 
         result
@@ -987,7 +1048,7 @@ impl Scheduler {
                         )?;
                         return Ok(());
                     };
-                    store.update_task_base_oid(&task.id, &parent_cand)?;
+                    store.record_baseline(&task.id, &parent_cand, "inherited")?;
                     task.base_oid = parent_cand;
                 }
             } else {
@@ -1009,8 +1070,13 @@ impl Scheduler {
             }
         }
 
-        let (repo_root_opt, worktree_path_opt) = if self.manage_git_worktrees {
-            let Some(repo_cfg) = self.config.repos.get(&task.repo_id).cloned() else {
+        let (repo_root_opt, worktree_path_opt, adhoc) = if self.manage_git_worktrees {
+            let repo_cfg = self
+                .store
+                .lock()
+                .expect("store lock")
+                .resolve_repo_config(&task.repo_id);
+            let Ok(repo_cfg) = repo_cfg else {
                 let mut store = self.store.lock().expect("store lock");
                 let _ = try_transition(
                     &mut store,
@@ -1024,23 +1090,40 @@ impl Scheduler {
                 return Ok(());
             };
 
-            let existing_wt = if task.brief.access == Access::Write {
+            let adhoc = git::is_adhoc_ref(&repo_cfg.target_ref);
+            let isolated = task.brief.access == Access::Write || adhoc;
+            let existing_wt = if isolated {
                 let store = self.store.lock().expect("store lock");
                 store.get_task_worktree(&task.id)?
             } else {
                 None
             };
 
-            let should_resolve_base =
-                (task.brief.access == Access::Write && !has_base_from && existing_wt.is_none())
+            let should_resolve_base = !has_base_from
+                && ((isolated && existing_wt.is_none())
                     || !git::is_valid_oid(&task.base_oid)
-                    || task.base_oid == "0000000000000000000000000000000000000000";
+                    || task.base_oid == git::ZERO_OID);
 
             if should_resolve_base {
-                match git::resolve_oid(&repo_cfg.root, &repo_cfg.target_ref).await {
-                    Ok(oid) => {
+                let baseline = if adhoc && task.brief.access == Access::Write {
+                    git::seed_adhoc_ref(&repo_cfg.root, &repo_cfg.target_ref).await
+                } else if adhoc {
+                    git::resolve_oid(&repo_cfg.root, "HEAD")
+                        .await
+                        .map(|oid| (oid, "adhoc_read_head"))
+                } else if task.brief.access == Access::Write
+                    && repo_cfg.target_ref == git::INTEGRATION_REF
+                {
+                    git::align_baseline(&repo_cfg.root).await
+                } else {
+                    git::resolve_oid(&repo_cfg.root, &repo_cfg.target_ref)
+                        .await
+                        .map(|oid| (oid, "configured_target"))
+                };
+                match baseline {
+                    Ok((oid, status)) => {
                         let mut store = self.store.lock().expect("store lock");
-                        store.update_task_base_oid(&task.id, &oid)?;
+                        store.record_baseline(&task.id, &oid, status)?;
                         task.base_oid = oid;
                     }
                     Err(_) => {
@@ -1059,10 +1142,35 @@ impl Scheduler {
                 }
             }
 
-            let wt_path = if task.brief.access == Access::Write {
+            let wt_path = if isolated {
                 if let Some(wt) = existing_wt {
                     PathBuf::from(wt.root_path)
                 } else {
+                    let read = task.brief.access == Access::Read;
+                    if read {
+                        // Record ownership before Git runs so startup recovery
+                        // can reclaim a worktree even if creation is interrupted.
+                        let (branch, path) = git::task_worktree_location(
+                            &self.config.runtime.worktree_root,
+                            &task.id,
+                        )
+                        .map_err(|err| StoreError::InvalidRepository(err.to_string()))?;
+                        let mut store = self.store.lock().expect("store lock");
+                        if store
+                            .get_task_record(&task.id)?
+                            .execution_state
+                            .is_terminal()
+                        {
+                            return Ok(());
+                        }
+                        store.register_worktree(
+                            &task.id,
+                            &task.repo_id,
+                            &branch,
+                            &path,
+                            &task.base_oid,
+                        )?;
+                    }
                     match git::git_add_task_worktree(
                         &repo_cfg.root,
                         &self.config.runtime.worktree_root,
@@ -1072,14 +1180,16 @@ impl Scheduler {
                     .await
                     {
                         Ok((branch_name, path)) => {
-                            let mut store = self.store.lock().expect("store lock");
-                            store.register_worktree(
-                                &task.id,
-                                &task.repo_id,
-                                &branch_name,
-                                &path,
-                                &task.base_oid,
-                            )?;
+                            if !read {
+                                let mut store = self.store.lock().expect("store lock");
+                                store.register_worktree(
+                                    &task.id,
+                                    &task.repo_id,
+                                    &branch_name,
+                                    &path,
+                                    &task.base_oid,
+                                )?;
+                            }
                             path
                         }
                         Err(_) => {
@@ -1101,9 +1211,9 @@ impl Scheduler {
                 inherited_ro_worktree.unwrap_or_else(|| repo_cfg.root.clone())
             };
 
-            (Some(repo_cfg.root), Some(wt_path))
+            (Some(repo_cfg.root), Some(wt_path), adhoc)
         } else {
-            (None, inherited_ro_worktree)
+            (None, inherited_ro_worktree, false)
         };
 
         let mut attempt_no: u32 = 1;
@@ -1498,6 +1608,47 @@ impl Scheduler {
                                 .await
                                 {
                                     Ok(frozen) => {
+                                        if adhoc
+                                            && git::verify_whitespace(
+                                                wt_path,
+                                                &task.base_oid,
+                                                Some(&frozen.candidate_oid),
+                                                self.remaining_until_opt(task.deadline_at).min(
+                                                    Duration::from_secs(
+                                                        self.config.runtime.validator_timeout_s,
+                                                    ),
+                                                ),
+                                                task_cancel.clone(),
+                                            )
+                                            .await
+                                            .is_err()
+                                        {
+                                            let mut store = self.store.lock().expect("store lock");
+                                            store.record_check_run(
+                                                &task.id,
+                                                &frozen.candidate_oid,
+                                                &task.base_oid,
+                                                crate::submission::ADHOC_DIFF_CHECK,
+                                                "fail",
+                                                task.deadline_at.unwrap_or_else(|| self.now_utc()),
+                                                None,
+                                            )?;
+                                            store.record_task_acceptance(
+                                                &task.id,
+                                                Acceptance::Fail,
+                                                Some(&frozen.diff_stats),
+                                            )?;
+                                            let _ = try_transition(
+                                                &mut store,
+                                                &task.id,
+                                                revision,
+                                                ExecutionState::NeedsBrain,
+                                                "adhoc_candidate_diff_check_failed",
+                                                Some(&frozen.candidate_oid),
+                                                None,
+                                            )?;
+                                            return Ok(());
+                                        }
                                         final_cand_oid = frozen.candidate_oid.clone();
                                         frozen_diff_stats = Some(frozen.diff_stats.clone());
                                         has_binary_diff =
@@ -1980,8 +2131,13 @@ impl Scheduler {
         review_task.brief.kind = "review".to_owned();
         review_task.brief.interaction_policy = Some(InteractionPolicy::NoPrompt);
         review_task.brief.allowed_globs = Vec::new();
+        let blockers = if task.brief.auto_merge.is_some() {
+            ",\"blockers\":[\"describe each blocking finding, or use an empty array\"]"
+        } else {
+            ""
+        };
         review_task.brief.objective = format!(
-            "Heterogeneous read-only second review (trigger: {trigger}) for task {} candidate_oid {candidate_oid}. Return JSON {{\"verdict\":\"pass|changes_requested|inconclusive\",\"candidate_oid\":\"{candidate_oid}\"}}.\nOriginal objective: {}",
+            "Heterogeneous read-only second review (trigger: {trigger}) for task {} candidate_oid {candidate_oid}. Return JSON {{\"verdict\":\"pass|changes_requested|inconclusive\",\"candidate_oid\":\"{candidate_oid}\"{blockers}}}.\nOriginal objective: {}",
             task.id, task.brief.objective
         );
 
@@ -2190,9 +2346,11 @@ impl Scheduler {
                     None
                 };
 
+                let parsed = parse_review_verdict(&summary);
+                let blockers_clear = parsed.as_ref().is_some_and(|review| review.blockers_clear);
                 let (recorded_verdict, next_state, reason_code) =
-                    evaluate_parsed_review(parse_review_verdict(&summary), candidate_oid);
-                store.record_review_run(
+                    evaluate_parsed_review(parsed, candidate_oid);
+                let review_id = store.record_review_run(
                     &task.id,
                     candidate_oid,
                     &task.base_oid,
@@ -2201,6 +2359,9 @@ impl Scheduler {
                     task.deadline_at.unwrap_or(now_done),
                     evidence_id.as_deref(),
                 )?;
+                if recorded_verdict == "pass" && blockers_clear {
+                    store.record_review_blockers_clear(&review_id)?;
+                }
                 let _ = try_transition(
                     &mut store,
                     &task.id,
