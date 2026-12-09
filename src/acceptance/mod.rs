@@ -12,10 +12,13 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::Config,
     domain::{relative_components, DiffSummary, SecondReview},
-    git::{collect_changed_paths, compute_diff_stats, ChangedPath},
+    git::{
+        collect_changed_paths, compute_diff_stats, is_adhoc_ref, verify_whitespace, ChangedPath,
+    },
     platform::{has_out_of_tree_reparse_point, run_command_in_job, CommandSpec},
     scheduler::{AcceptanceOutcome, AcceptanceRunner, BoxFuture},
     store::{Store, TaskRecord},
+    submission::{ADHOC_CARGO_CHECK, ADHOC_DIFF_CHECK},
 };
 
 const BUILTIN_FORBIDDEN_PATHS: [&str; 2] = [".git", ".git/**"];
@@ -60,7 +63,12 @@ impl AcceptanceRunner for RealAcceptanceRunner {
             let started = Instant::now();
             let mut checks_summary = BTreeMap::new();
 
-            let Some(repo_cfg) = self.config.repos.get(&task.repo_id) else {
+            let repo_cfg = self
+                .store
+                .lock()
+                .expect("store lock")
+                .resolve_repo_config(&task.repo_id);
+            let Ok(mut repo_cfg) = repo_cfg else {
                 checks_summary.insert("diff_scope".to_owned(), "fail".to_owned());
                 return AcceptanceOutcome {
                     passed: false,
@@ -70,9 +78,12 @@ impl AcceptanceRunner for RealAcceptanceRunner {
                 };
             };
 
-            let worktree_path = if task.brief.access == crate::domain::Access::Read {
+            let adhoc = is_adhoc_ref(&repo_cfg.target_ref);
+            let worktree_path = if task.brief.access == crate::domain::Access::Read && !adhoc {
                 checks_summary.insert("diff_scope".to_owned(), "pass".to_owned());
-                if task.brief.checks.is_empty() {
+                if task.brief.checks.is_empty()
+                    && (task.brief.repo_path.is_none() || repo_cfg.checks.is_empty())
+                {
                     return AcceptanceOutcome {
                         passed: true,
                         checks_summary,
@@ -117,7 +128,43 @@ impl AcceptanceRunner for RealAcceptanceRunner {
                 wt
             };
 
-            for check_id in &task.brief.checks {
+            let mut selected_checks = task.brief.checks.clone();
+            if adhoc {
+                if worktree_path.join("Cargo.toml").is_file() {
+                    repo_cfg
+                        .checks
+                        .entry(ADHOC_CARGO_CHECK.to_owned())
+                        .or_insert_with(|| ["cargo", "test"].map(str::to_owned).to_vec());
+                }
+                selected_checks.retain(|id| id != ADHOC_DIFF_CHECK);
+                if let Err(err) = verify_whitespace(
+                    &worktree_path,
+                    &task.base_oid,
+                    None,
+                    timeout.saturating_sub(started.elapsed()),
+                    cancel.clone(),
+                )
+                .await
+                {
+                    checks_summary.insert(ADHOC_DIFF_CHECK.to_owned(), "fail".to_owned());
+                    return AcceptanceOutcome {
+                        passed: false,
+                        checks_summary,
+                        failure_feedback: Some(err.to_string()),
+                        diff_stats: None,
+                    };
+                }
+                checks_summary.insert(ADHOC_DIFF_CHECK.to_owned(), "pass".to_owned());
+            }
+            if task.brief.repo_path.is_some() || adhoc {
+                for id in repo_cfg.checks.keys() {
+                    if !(selected_checks.contains(id) || adhoc && id == ADHOC_DIFF_CHECK) {
+                        selected_checks.push(id.clone());
+                    }
+                }
+            }
+
+            for check_id in &selected_checks {
                 if cancel.is_cancelled() {
                     checks_summary.insert(check_id.clone(), "canceled".to_owned());
                     return AcceptanceOutcome {
@@ -247,6 +294,25 @@ impl AcceptanceRunner for RealAcceptanceRunner {
                     failure_feedback: Some(format!("post-check scope violation: {reason}")),
                     diff_stats: None,
                 };
+            }
+            if adhoc && !selected_checks.is_empty() {
+                if let Err(err) = verify_whitespace(
+                    &worktree_path,
+                    &task.base_oid,
+                    None,
+                    timeout.saturating_sub(started.elapsed()),
+                    cancel.clone(),
+                )
+                .await
+                {
+                    checks_summary.insert(ADHOC_DIFF_CHECK.to_owned(), "fail".to_owned());
+                    return AcceptanceOutcome {
+                        passed: false,
+                        checks_summary,
+                        failure_feedback: Some(err.to_string()),
+                        diff_stats: None,
+                    };
+                }
             }
 
             let diff_stats = compute_diff_stats(&worktree_path, &task.base_oid, candidate_oid)
@@ -419,6 +485,7 @@ fn matched_high_risk_path(changed_paths: &[String]) -> Option<String> {
 pub struct ParsedReviewVerdict {
     pub verdict: String,
     pub candidate_oid: Option<String>,
+    pub blockers_clear: bool,
 }
 
 pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
@@ -426,6 +493,7 @@ pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
     struct JsonReview {
         verdict: Option<String>,
         candidate_oid: Option<String>,
+        blockers: Option<serde_json::Value>,
     }
 
     fn normalize_verdict(raw: &str) -> Option<String> {
@@ -442,6 +510,11 @@ pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
             return Some(ParsedReviewVerdict {
                 verdict: v,
                 candidate_oid: parsed.candidate_oid.map(|s| s.trim().to_owned()),
+                blockers_clear: parsed
+                    .blockers
+                    .as_ref()
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(Vec::is_empty),
             });
         }
     }
@@ -455,6 +528,11 @@ pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
                     return Some(ParsedReviewVerdict {
                         verdict: v,
                         candidate_oid: parsed.candidate_oid.map(|s| s.trim().to_owned()),
+                        blockers_clear: parsed
+                            .blockers
+                            .as_ref()
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(Vec::is_empty),
                     });
                 }
             }
@@ -489,6 +567,7 @@ pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
     found_verdict.map(|verdict| ParsedReviewVerdict {
         verdict,
         candidate_oid: found_oid,
+        blockers_clear: false,
     })
 }
 

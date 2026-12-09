@@ -105,7 +105,8 @@ fail_check = ["cmd", "/C", "echo check_failed_stderr 1>&2 && exit 1"]
 fn make_brief(checks: Vec<&str>, allowed_globs: Vec<&str>, request_id: &str) -> TaskBrief {
     TaskBrief {
         schema_version: 1,
-        repo_id: "orch-pilot".to_owned(),
+        repo_id: Some("orch-pilot".to_owned()),
+        repo_path: None,
         kind: "fix".to_owned(),
         access: Access::Write,
         objective: format!("task {request_id}"),
@@ -119,6 +120,7 @@ fn make_brief(checks: Vec<&str>, allowed_globs: Vec<&str>, request_id: &str) -> 
         task_deadline_s: Some(120),
         interaction_policy: None,
         second_review: None,
+        auto_merge: None,
         request_id: Some(request_id.to_owned()),
     }
 }

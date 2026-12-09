@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -12,17 +8,44 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::{
     domain::{
-        Access, CleanupAction, ExecutionState, FinalizeAction, FinalizeState, GraphNodeSummary,
-        GraphReceipt, GraphSpec, Receipt, ReceiptError, ReviewSummary, TaskBrief, Worker,
-        RECEIPT_MAX_BYTES, SCHEMA_VERSION,
+        CleanupAction, ExecutionState, FinalizeAction, FinalizeState, GraphSpec, TaskBrief, Worker,
     },
+    receipt::{auto_merge_pending, CollectError},
     scheduler::Scheduler,
     store::{
-        issue_decision_token, issue_graph_decision_token, verify_decision_token,
-        verify_graph_decision_token, BreakerKey, DecisionBinding, GraphDecisionBinding,
-        GraphEdgeRecord, GraphResultHead, NewFinalizationRecord, Store, StoreError, TaskRecord,
+        verify_decision_token, verify_graph_decision_token, BreakerKey, DecisionBinding,
+        GraphDecisionBinding, NewFinalizationRecord, StoreError, TaskRecord,
     },
+    submission,
 };
+
+pub(crate) async fn serve_stdio_with<Fut: Future<Output = Option<Value>>>(
+    handle: impl Fn(Value) -> Fut,
+) -> Result<(), std::io::Error> {
+    let mut stdout = tokio::io::stdout();
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<Value>(trimmed) {
+            Ok(req) => handle(req).await,
+            Err(err) => Some(jsonrpc_error(
+                Value::Null,
+                -32700,
+                &format!("parse error: {err}"),
+            )),
+        };
+        if let Some(resp) = response {
+            let mut serialized = resp.to_string();
+            serialized.push('\n');
+            stdout.write_all(serialized.as_bytes()).await?;
+            stdout.flush().await?;
+        }
+    }
+    Ok(())
+}
 
 pub struct McpServer {
     scheduler: Arc<Scheduler>,
@@ -38,32 +61,7 @@ impl McpServer {
     }
 
     pub async fn serve_stdio(&self) -> Result<(), std::io::Error> {
-        let stdin = tokio::io::stdin();
-        let mut stdout = tokio::io::stdout();
-        let mut lines = BufReader::new(stdin).lines();
-
-        while let Some(line) = lines.next_line().await? {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let response = match serde_json::from_str::<Value>(trimmed) {
-                Ok(req) => self.handle_request(&req).await,
-                Err(err) => Some(jsonrpc_error(
-                    Value::Null,
-                    -32700,
-                    &format!("parse error: {err}"),
-                )),
-            };
-            if let Some(resp) = response {
-                let mut serialized = serde_json::to_string(&resp)
-                    .unwrap_or_else(|_| r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"serialization error"}}"#.to_owned());
-                serialized.push('\n');
-                stdout.write_all(serialized.as_bytes()).await?;
-                stdout.flush().await?;
-            }
-        }
-        Ok(())
+        serve_stdio_with(|req| async move { self.handle_request(&req).await }).await
     }
 
     pub async fn handle_request(&self, req: &Value) -> Option<Value> {
@@ -118,7 +116,7 @@ impl McpServer {
             .unwrap_or_else(|| json!({}));
 
         let outcome = match name {
-            "dispatch" => self.tool_dispatch(args),
+            "dispatch" => self.tool_dispatch(args).await,
             "dispatch_graph" => self.tool_dispatch_graph(args),
             "task_status" => self.tool_task_status(args),
             "task_collect" => self.tool_task_collect(args).await,
@@ -132,7 +130,7 @@ impl McpServer {
         Ok(outcome)
     }
 
-    fn tool_dispatch(&self, args: Value) -> Value {
+    async fn tool_dispatch(&self, args: Value) -> Value {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Args {
@@ -145,28 +143,13 @@ impl McpServer {
             Err(err) => return tool_err("invalid_arguments", &err.to_string()),
         };
 
-        if parsed.request_id.trim().is_empty() || parsed.request_id.contains('\0') {
-            return tool_err("validation_error", "request_id must be non-empty");
-        }
-
-        let defaults = self.scheduler.config().runtime.task_defaults();
-        if let Err(err) = parsed.brief.validate_with_defaults(defaults) {
-            return tool_err("validation_error", &err.to_string());
-        }
-
-        let base_oid = "0000000000000000000000000000000000000000";
-        let policy = self.scheduler.config().runtime.path_conflict_policy;
-        let outcome = {
-            let mut store = self.scheduler.store().lock().expect("store lock");
-            store.enqueue_task_idempotent_with_policy(
-                "dispatch",
-                &parsed.request_id,
-                &parsed.brief,
-                base_oid,
-                defaults,
-                policy,
-            )
-        };
+        let outcome = submission::enqueue_task(
+            self.scheduler.store(),
+            self.scheduler.config(),
+            &parsed.request_id,
+            &parsed.brief,
+        )
+        .await;
 
         match outcome {
             Ok(enqueued) => {
@@ -186,6 +169,9 @@ impl McpServer {
             ),
             Err(StoreError::UnknownRepo(repo)) => {
                 tool_err("unknown_repo", &format!("unknown repository: {repo}"))
+            }
+            Err(err @ (StoreError::Validation(_) | StoreError::InvalidRepository(_))) => {
+                tool_err("validation_error", &err.to_string())
             }
             Err(StoreError::PathConflict {
                 conflicting_id,
@@ -208,31 +194,15 @@ impl McpServer {
             Err(err) => return tool_err("invalid_arguments", &err.to_string()),
         };
 
-        let Some(request_id) = parsed.request_id.clone() else {
+        let Some(request_id) = parsed.request_id.as_deref() else {
             return tool_err("validation_error", "request_id is required");
         };
-        if request_id.trim().is_empty() || request_id.contains('\0') {
-            return tool_err("validation_error", "request_id must be non-empty");
-        }
-
-        let defaults = self.scheduler.config().runtime.task_defaults();
-        if let Err(err) = parsed.validate_with_defaults(defaults) {
-            return tool_err("validation_error", &err.to_string());
-        }
-
-        let base_oid = "0000000000000000000000000000000000000000";
-        let policy = self.scheduler.config().runtime.path_conflict_policy;
-        let outcome = {
-            let mut store = self.scheduler.store().lock().expect("store lock");
-            store.enqueue_graph_idempotent_with_policy(
-                "dispatch_graph",
-                &request_id,
-                &parsed,
-                base_oid,
-                defaults,
-                policy,
-            )
-        };
+        let outcome = submission::enqueue_graph(
+            self.scheduler.store(),
+            self.scheduler.config(),
+            request_id,
+            &parsed,
+        );
 
         match outcome {
             Ok(enqueued) => {
@@ -351,251 +321,26 @@ impl McpServer {
             Err(err) => return tool_err("invalid_arguments", &err.to_string()),
         };
 
-        let (graph, tasks, edges, repo) = {
-            let mut store = self.scheduler.store().lock().expect("store lock");
-            match store.get_task_record(&parsed.id) {
-                Ok(task) => return Self::collect_single_task(&mut store, task),
-                Err(StoreError::NotFound { .. }) => {}
-                Err(err) => return tool_err("store_error", &err.to_string()),
-            }
-
-            let graph = match store.get_graph_record(&parsed.id) {
-                Ok(g) => g,
-                Err(StoreError::NotFound { .. }) => {
-                    return tool_err("not_found", "task or graph not found")
-                }
-                Err(err) => return tool_err("store_error", &err.to_string()),
-            };
-
-            let tasks = match store.list_graph_tasks(&graph.id) {
-                Ok(t) => t,
-                Err(err) => return tool_err("store_error", &err.to_string()),
-            };
-
-            if let Some(target_node_id) = &parsed.node_id {
-                let Some(node_task) = tasks
-                    .into_iter()
-                    .find(|t| t.node_id.as_deref() == Some(target_node_id.as_str()))
-                else {
-                    return tool_err("not_found", "node_id not found in graph");
+        match crate::receipt::collect(
+            self.scheduler.store(),
+            &parsed.id,
+            parsed.node_id.as_deref(),
+            self.scheduler.manage_git_worktrees(),
+        )
+        .await
+        {
+            Ok(receipt) => tool_ok_text(receipt.json),
+            Err(err) => {
+                let code = match &err {
+                    CollectError::NotFound | CollectError::NodeNotFound => "not_found",
+                    CollectError::NotReady => "not_ready",
+                    CollectError::TargetRef(_) => "target_ref_unresolved",
+                    CollectError::Store(_) => "store_error",
+                    CollectError::Receipt(_) => "receipt_error",
                 };
-                return Self::collect_single_task(&mut store, node_task);
+                tool_err(code, &err.to_string())
             }
-
-            if !graph.execution_state.is_terminal() {
-                return tool_err(
-                    "not_ready",
-                    "graph has not reached a terminal execution state",
-                );
-            }
-
-            let edges = match store.list_graph_edges(&graph.id) {
-                Ok(e) => e,
-                Err(err) => return tool_err("store_error", &err.to_string()),
-            };
-
-            let repo = match store.get_repo(&graph.repo_id) {
-                Ok(r) => r,
-                Err(err) => return tool_err("store_error", &err.to_string()),
-            };
-            (graph, tasks, edges, repo)
-        };
-
-        let resolved_target_oid = if self.scheduler.manage_git_worktrees()
-            || Path::new(&repo.root).join(".git").exists()
-        {
-            crate::git::resolve_oid(Path::new(&repo.root), &repo.target_ref)
-                .await
-                .ok()
-        } else {
-            None
-        };
-        let old_target_oid = resolved_target_oid.unwrap_or_else(|| {
-            tasks
-                .first()
-                .map(|t| t.base_oid.clone())
-                .unwrap_or_else(|| "0000000000000000000000000000000000000000".to_owned())
-        });
-
-        let result_heads = topo_sort_result_heads(&tasks, &edges, &graph.result_node_ids);
-        let binding = GraphDecisionBinding {
-            graph_id: graph.id.clone(),
-            revision: graph.revision,
-            result_heads,
-            target_ref: repo.target_ref,
-            old_target_oid,
-        };
-        let token = issue_graph_decision_token(&binding);
-
-        let nodes = {
-            let mut store = self.scheduler.store().lock().expect("store lock");
-            if let Err(err) = store.save_graph_decision_token(&graph.id, &token, &binding) {
-                return tool_err("store_error", &err.to_string());
-            }
-            let mut nodes = Vec::with_capacity(tasks.len());
-            for t in tasks {
-                let artifacts = store.list_task_artifacts(&t.id).unwrap_or_default();
-                nodes.push(GraphNodeSummary {
-                    node_id: t.node_id.unwrap_or_else(|| t.id.clone()),
-                    task_id: t.id,
-                    execution_state: t.execution_state,
-                    finalize_state: t.finalize_state,
-                    reason_code: t.reason_code,
-                    base_oid: Some(t.base_oid),
-                    candidate_oid: t.candidate_oid,
-                    artifacts,
-                });
-            }
-            nodes
-        };
-
-        let mut receipt = GraphReceipt {
-            schema_version: SCHEMA_VERSION,
-            graph_id: graph.id,
-            execution_state: graph.execution_state,
-            finalize_state: graph.finalize_state,
-            reason_code: graph.reason_code,
-            event_seq: graph.last_event_seq,
-            nodes,
-            result_node_ids: graph.result_node_ids,
-            decision_token: Some(token),
-            truncated: false,
-        };
-
-        let json_str = match receipt.to_bounded_json(RECEIPT_MAX_BYTES) {
-            Ok(s) => s,
-            Err(ReceiptError::RequiredFieldsTooLarge { .. }) => {
-                receipt.reason_code = truncate_utf8(&receipt.reason_code, 200);
-                receipt.truncated = true;
-                match receipt.to_bounded_json(RECEIPT_MAX_BYTES) {
-                    Ok(s) => s,
-                    Err(err) => return tool_err("receipt_error", &err.to_string()),
-                }
-            }
-            Err(err) => return tool_err("receipt_error", &err.to_string()),
-        };
-
-        tool_ok_text(json_str)
-    }
-
-    fn collect_single_task(store: &mut Store, task: TaskRecord) -> Value {
-        if !task.execution_state.is_terminal() {
-            return tool_err(
-                "not_ready",
-                "task has not reached a terminal execution state",
-            );
         }
-
-        let repo = match store.get_repo(&task.repo_id) {
-            Ok(r) => r,
-            Err(err) => return tool_err("store_error", &err.to_string()),
-        };
-
-        let decision_token = if task.execution_state == ExecutionState::Ready {
-            let cand_oid = task
-                .candidate_oid
-                .clone()
-                .unwrap_or_else(|| task.base_oid.clone());
-            let binding = DecisionBinding {
-                task_id: task.id.clone(),
-                revision: task.revision,
-                candidate_oid: cand_oid,
-                target_ref: repo.target_ref.clone(),
-                target_oid: task.base_oid.clone(),
-            };
-            let token = issue_decision_token(&binding);
-            if let Err(err) = store.save_decision_token(&task.id, &token, &binding) {
-                return tool_err("store_error", &err.to_string());
-            }
-            Some(token)
-        } else {
-            // Also issue a decision token bound to the terminal task so discard can be verified
-            let cand_oid = task
-                .candidate_oid
-                .clone()
-                .unwrap_or_else(|| task.base_oid.clone());
-            let binding = DecisionBinding {
-                task_id: task.id.clone(),
-                revision: task.revision,
-                candidate_oid: cand_oid,
-                target_ref: repo.target_ref.clone(),
-                target_oid: task.base_oid.clone(),
-            };
-            let token = issue_decision_token(&binding);
-            if let Err(err) = store.save_decision_token(&task.id, &token, &binding) {
-                return tool_err("store_error", &err.to_string());
-            }
-            Some(token)
-        };
-
-        let worker = store.latest_attempt_worker(&task.id).ok().flatten();
-        let checks = store.list_check_runs(&task.id).unwrap_or_default();
-        let artifacts = store.list_task_artifacts(&task.id).unwrap_or_default();
-        let (acceptance, diff) = store
-            .get_task_acceptance(&task.id)
-            .unwrap_or((crate::domain::Acceptance::NotRun, None));
-
-        let review_run = store.get_latest_review_run(&task.id).ok().flatten();
-        let review_meta = store.get_second_review_meta(&task.id).ok().flatten();
-        let second_review = if let Some(run) = review_run {
-            Some(ReviewSummary {
-                status: run.verdict,
-                worker: Some(run.reviewer),
-                trigger: review_meta.map(|m| m.trigger),
-                candidate_oid: Some(run.candidate_oid),
-            })
-        } else if task.brief.access == Access::Write
-            && task.execution_state == ExecutionState::Ready
-        {
-            Some(ReviewSummary {
-                status: "not_required".to_owned(),
-                worker: None,
-                trigger: None,
-                candidate_oid: task.candidate_oid.clone(),
-            })
-        } else if let Some(meta) = review_meta {
-            Some(ReviewSummary {
-                status: "inconclusive".to_owned(),
-                worker: Some(meta.reviewer),
-                trigger: Some(meta.trigger),
-                candidate_oid: task.candidate_oid.clone(),
-            })
-        } else {
-            None
-        };
-
-        let mut receipt = Receipt {
-            schema_version: SCHEMA_VERSION,
-            id: task.id,
-            execution_state: task.execution_state,
-            finalize_state: task.finalize_state,
-            reason_code: task.reason_code,
-            event_seq: task.last_event_seq,
-            acceptance,
-            decision_token,
-            worker,
-            quality_repairs: Some(task.quality_repairs),
-            checks,
-            diff,
-            second_review,
-            artifacts,
-            truncated: false,
-        };
-
-        let json_str = match receipt.to_bounded_json(RECEIPT_MAX_BYTES) {
-            Ok(s) => s,
-            Err(ReceiptError::RequiredFieldsTooLarge { .. }) => {
-                receipt.reason_code = truncate_utf8(&receipt.reason_code, 200);
-                receipt.truncated = true;
-                match receipt.to_bounded_json(RECEIPT_MAX_BYTES) {
-                    Ok(s) => s,
-                    Err(err) => return tool_err("receipt_error", &err.to_string()),
-                }
-            }
-            Err(err) => return tool_err("receipt_error", &err.to_string()),
-        };
-
-        tool_ok_text(json_str)
     }
 
     fn tool_task_cancel(&self, args: Value) -> Value {
@@ -710,6 +455,13 @@ impl McpServer {
                 Ok(task) => {
                     if !task.execution_state.is_terminal() {
                         return tool_err("not_ready", "task is not in a terminal execution state");
+                    }
+                    match auto_merge_pending(&store, &task) {
+                        Ok(true) => {
+                            return tool_err("not_ready", "automatic finalization is in progress")
+                        }
+                        Ok(false) => {}
+                        Err(err) => return tool_err("store_error", &err.to_string()),
                     }
                     if parsed.action == FinalizeAction::Merge
                         && task.execution_state != ExecutionState::Ready
@@ -1023,7 +775,7 @@ impl McpServer {
     }
 }
 
-fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
+pub(crate) fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -1080,85 +832,18 @@ fn tool_err_with_details(code: &str, message: &str, details: Value) -> Value {
     })
 }
 
-fn topo_sort_result_heads(
-    tasks: &[TaskRecord],
-    edges: &[GraphEdgeRecord],
-    result_node_ids: &[String],
-) -> Vec<GraphResultHead> {
-    let task_map: HashMap<&str, &TaskRecord> = tasks.iter().map(|t| (t.id.as_str(), t)).collect();
-    let mut in_deg: HashMap<&str, usize> = tasks.iter().map(|t| (t.id.as_str(), 0)).collect();
-    let mut adj: HashMap<&str, Vec<&str>> =
-        tasks.iter().map(|t| (t.id.as_str(), Vec::new())).collect();
-    let mut seen_edges = BTreeSet::new();
-
-    for edge in edges {
-        if seen_edges.insert((edge.from_task_id.as_str(), edge.to_task_id.as_str())) {
-            if let (Some(neighbors), Some(deg)) = (
-                adj.get_mut(edge.from_task_id.as_str()),
-                in_deg.get_mut(edge.to_task_id.as_str()),
-            ) {
-                neighbors.push(edge.to_task_id.as_str());
-                *deg += 1;
-            }
-        }
-    }
-
-    let mut ready: BTreeSet<(String, String)> = BTreeSet::new();
-    for (&tid, &deg) in &in_deg {
-        if deg == 0 {
-            let nid = task_map[tid].node_id.clone().unwrap_or_default();
-            ready.insert((nid, tid.to_owned()));
-        }
-    }
-
-    let result_set: BTreeSet<&str> = result_node_ids.iter().map(String::as_str).collect();
-    let mut heads = Vec::new();
-    while let Some((nid, tid)) = ready.pop_first() {
-        if result_set.contains(nid.as_str()) {
-            let t = task_map[tid.as_str()];
-            heads.push(GraphResultHead {
-                node_id: nid,
-                task_id: t.id.clone(),
-                candidate_oid: t
-                    .candidate_oid
-                    .clone()
-                    .unwrap_or_else(|| t.base_oid.clone()),
-            });
-        }
-        if let Some(neighbors) = adj.get(tid.as_str()) {
-            for &next_tid in neighbors {
-                let deg = in_deg.get_mut(next_tid).expect("next_tid in in_deg");
-                *deg -= 1;
-                if *deg == 0 {
-                    let next_nid = task_map[next_tid].node_id.clone().unwrap_or_default();
-                    ready.insert((next_nid, next_tid.to_owned()));
-                }
-            }
-        }
-    }
-    heads
-}
-
 fn hash_json(val: &Value) -> String {
     let bytes = serde_json::to_vec(val).unwrap_or_default();
     hex::encode(Sha256::digest(bytes))
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
 }
 
 fn tool_definitions() -> Value {
     let brief_schema = json!({
         "type": "object",
         "properties": {
+            "repo_id": { "type": "string" },
+            "repo_path": { "type": "string", "description": "Absolute Git worktree root, for a standalone task." },
+            "auto_merge": { "type": "string", "enum": ["low_risk"] },
             "effort": {
                 "type": "string",
                 "enum": ["medium", "high", "xhigh"],
@@ -1194,7 +879,8 @@ fn tool_definitions() -> Value {
                         "items": { "type": "object", "properties": { "brief": brief_schema } }
                     },
                     "result_node_ids": { "type": "array", "items": { "type": "string" } },
-                    "graph_deadline_s": { "type": "integer" }
+                    "graph_deadline_s": { "type": "integer" },
+                    "auto_merge": { "type": "string", "enum": ["low_risk"] }
                 }
             }
         },

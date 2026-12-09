@@ -38,7 +38,8 @@ target_ref = "refs/heads/orch/integration"
 fn sample_brief(repo_id: &str, objective: &str) -> TaskBrief {
     TaskBrief {
         schema_version: 1,
-        repo_id: repo_id.to_owned(),
+        repo_id: Some(repo_id.to_owned()),
+        repo_path: None,
         kind: "fix".to_owned(),
         access: Access::Write,
         objective: objective.to_owned(),
@@ -52,6 +53,7 @@ fn sample_brief(repo_id: &str, objective: &str) -> TaskBrief {
         task_deadline_s: None,
         interaction_policy: None,
         second_review: None,
+        auto_merge: None,
         request_id: Some("req_1".to_owned()),
     }
 }
@@ -99,6 +101,25 @@ fn idempotent_enqueue_replays_same_payload_and_rejects_conflict() {
         )
         .unwrap_err();
     assert!(matches!(err, StoreError::IdempotencyConflict { .. }));
+}
+
+#[test]
+fn ambiguous_legacy_submissions_conflict_in_the_canonical_namespace() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("orch.sqlite3")).unwrap();
+    store.sync_repos(&test_config(dir.path())).unwrap();
+    let mut brief = sample_brief("orch-pilot", "same legacy payload");
+    brief.request_id = None;
+    let id = Uuid::new_v4().to_string();
+    let mut enqueue =
+        |tool| store.enqueue_task_idempotent(tool, &id, &brief, "base", TaskDefaults::default());
+    let cli = enqueue("run").unwrap();
+    let mcp = enqueue("dispatch").unwrap();
+    assert_ne!(cli.receipt.id, mcp.receipt.id);
+    assert!(matches!(
+        enqueue(crate::submission::SUBMIT_TASK),
+        Err(StoreError::IdempotencyConflict { .. })
+    ));
 }
 
 #[test]
@@ -601,6 +622,72 @@ fn startup_recovery_exports_orphaned_validation_duration_once() {
             })
         );
     }
+}
+
+#[test]
+fn phase1_registration_must_match_before_first_owner_is_persisted() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("phase1.sqlite3");
+    let config = test_config(dir.path());
+    let repo = &config.repos["orch-pilot"];
+    let now = format_utc(Utc::now());
+    let conn = Connection::open(&db_path).unwrap();
+    for (version, sql) in [
+        (1, MIGRATION_0001),
+        (2, MIGRATION_0002),
+        (3, MIGRATION_0003),
+        (4, MIGRATION_0004),
+        (5, MIGRATION_0005),
+    ] {
+        conn.execute_batch(sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations VALUES (?1, 'fixture_phase1', ?2)",
+            params![version, now],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO repos VALUES ('orch-pilot', ?1, ?2, ?3, ?4, ?5)",
+        params![
+            repo.root.to_string_lossy(),
+            repo.target_ref,
+            repo.policy_version,
+            serde_json::to_string(repo).unwrap(),
+            now
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut store = Store::open(&db_path).unwrap();
+    let owner = ConfigurationOwner {
+        source: "fixture/orch.toml".to_owned(),
+        fingerprint: "fixture".to_owned(),
+    };
+    let mut incompatible = config.clone();
+    let mut invalid_root = repo.clone();
+    invalid_root.root = dir.path().join("other");
+    let mut invalid_target = repo.clone();
+    invalid_target.target_ref = "refs/heads/elsewhere".to_owned();
+    let mut invalid_policy = repo.clone();
+    invalid_policy.forbidden_paths.push("secrets/**".to_owned());
+    for invalid in [invalid_root, invalid_target, invalid_policy] {
+        incompatible.repos.insert("orch-pilot".to_owned(), invalid);
+        assert!(matches!(
+            store.sync_repos_with_identities(&incompatible, &BTreeMap::new(), Some(&owner)),
+            Err(StoreError::ConfigurationMismatch(_))
+        ));
+        assert_eq!(store.resolve_repo_config("orch-pilot").unwrap(), *repo);
+        assert!(store.get_heartbeat().unwrap().is_none());
+    }
+    assert_eq!(store.validate_configuration(&config, &owner).unwrap(), None);
+    store
+        .sync_repos_with_identities(&config, &BTreeMap::new(), Some(&owner))
+        .unwrap();
+    assert_eq!(
+        store.validate_configuration(&config, &owner).unwrap(),
+        Some(true)
+    );
 }
 
 #[test]

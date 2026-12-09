@@ -1,6 +1,9 @@
 mod paths;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    path::PathBuf,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -33,6 +36,7 @@ wire_enum!(InteractionPolicy {
 });
 wire_enum!(SecondReview { KeyOnly = "key_only", Always = "always", Off = "off" });
 wire_enum!(Effort { Medium = "medium", High = "high", Xhigh = "xhigh" });
+wire_enum!(AutoMerge { LowRisk = "low_risk" });
 wire_enum!(ExecutionState {
     Queued = "queued",
     Running = "running",
@@ -248,7 +252,10 @@ impl Default for TaskDefaults {
 #[serde(deny_unknown_fields)]
 pub struct TaskBrief {
     pub schema_version: u32,
-    pub repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_path: Option<PathBuf>,
     pub kind: String,
     pub access: Access,
     pub objective: String,
@@ -276,6 +283,8 @@ pub struct TaskBrief {
     pub interaction_policy: Option<InteractionPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_review: Option<SecondReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_merge: Option<AutoMerge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
 }
@@ -308,10 +317,26 @@ impl TaskBrief {
         if self.schema_version != SCHEMA_VERSION {
             return Err(ValidationError::new("schema_version", "must be 1"));
         }
-        for (field, value) in [("repo_id", self.repo_id.as_str()), ("kind", &self.kind)] {
-            if !is_identifier(value) {
-                return Err(ValidationError::new(field, "invalid identifier"));
+        match (&self.repo_id, &self.repo_path) {
+            (Some(id), None) if is_identifier(id) => {}
+            (Some(_), None) => return Err(ValidationError::new("repo_id", "invalid identifier")),
+            (None, Some(path))
+                if path.is_absolute() && !path.to_string_lossy().chars().any(char::is_control) => {}
+            (None, Some(_)) => {
+                return Err(ValidationError::new(
+                    "repo_path",
+                    "must be an absolute path",
+                ));
             }
+            _ => {
+                return Err(ValidationError::new(
+                    "repo_id",
+                    "provide exactly one of repo_id and repo_path",
+                ));
+            }
+        }
+        if !is_identifier(&self.kind) {
+            return Err(ValidationError::new("kind", "invalid identifier"));
         }
         if self.objective.trim().is_empty() || self.objective.contains('\0') {
             return Err(ValidationError::new("objective", "invalid or empty text"));
@@ -457,6 +482,8 @@ pub struct Receipt {
     pub acceptance: Acceptance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_token: Option<String>,
+    #[serde(flatten)]
+    pub merge: MergeReceipt,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<Worker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -471,6 +498,22 @@ pub struct Receipt {
     pub artifacts: BTreeMap<String, String>,
     #[serde(default)]
     pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct MergeReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_merged: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_merge_block_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_state: Option<CleanupState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stat: Option<DiffSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_status: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -501,7 +544,7 @@ pub enum ReceiptError {
 }
 
 impl Receipt {
-    /// Mandatory fields, including an applicable decision token, are kept verbatim.
+    /// Keep decision and merge fields while omitting optional details to fit the budget.
     pub fn to_bounded_json(&self, max_bytes: usize) -> Result<String, ReceiptError> {
         let full = serde_json::to_string(self)?;
         if full.len() <= max_bytes {
@@ -517,6 +560,7 @@ impl Receipt {
             event_seq: self.event_seq,
             acceptance: self.acceptance,
             decision_token: self.decision_token.clone(),
+            merge: self.merge.clone(),
             worker: None,
             quality_repairs: None,
             checks: BTreeMap::new(),
@@ -569,7 +613,7 @@ impl Receipt {
 }
 
 fn update_if_fits(
-    receipt: &Receipt,
+    receipt: &impl Serialize,
     json: &mut String,
     max_bytes: usize,
 ) -> Result<bool, serde_json::Error> {
@@ -603,6 +647,8 @@ pub struct GraphSpec {
     pub result_node_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_deadline_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_merge: Option<AutoMerge>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
 }
@@ -647,8 +693,14 @@ impl GraphSpec {
                     "duplicate node_id in graph",
                 ));
             }
+            if node.brief.repo_path.is_some() {
+                return Err(ValidationError::new(
+                    "brief.repo_path",
+                    "DAG nodes require a registered repository ID",
+                ));
+            }
             node.brief.validate_with_defaults(defaults)?;
-            if node.brief.repo_id != self.repo_id {
+            if node.brief.repo_id.as_deref() != Some(self.repo_id.as_str()) {
                 return Err(ValidationError::new(
                     "brief.repo_id",
                     "node brief repo_id must match graph repo_id",
@@ -895,6 +947,8 @@ pub struct GraphReceipt {
     pub result_node_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_token: Option<String>,
+    #[serde(flatten)]
+    pub merge: MergeReceipt,
     #[serde(default)]
     pub truncated: bool,
 }
@@ -914,8 +968,9 @@ impl GraphReceipt {
             reason_code: self.reason_code.clone(),
             event_seq: self.event_seq,
             nodes: Vec::new(),
-            result_node_ids: self.result_node_ids.clone(),
+            result_node_ids: Vec::new(),
             decision_token: self.decision_token.clone(),
+            merge: self.merge.clone(),
             truncated: true,
         };
         let mut json = serde_json::to_string(&receipt)?;
@@ -923,13 +978,17 @@ impl GraphReceipt {
             return Err(ReceiptError::RequiredFieldsTooLarge { max_bytes });
         }
 
+        for id in &self.result_node_ids {
+            receipt.result_node_ids.push(id.clone());
+            if !update_if_fits(&receipt, &mut json, max_bytes)? {
+                receipt.result_node_ids.pop();
+                break;
+            }
+        }
         for node in &self.nodes {
             receipt.nodes.push(node.clone());
-            if let Ok(candidate) = serde_json::to_string(&receipt) {
-                if candidate.len() <= max_bytes {
-                    json = candidate;
-                    continue;
-                }
+            if update_if_fits(&receipt, &mut json, max_bytes)? {
+                continue;
             }
             receipt.nodes.pop();
 
@@ -944,11 +1003,8 @@ impl GraphReceipt {
                 artifacts: BTreeMap::new(),
             };
             receipt.nodes.push(compact_node);
-            if let Ok(candidate) = serde_json::to_string(&receipt) {
-                if candidate.len() <= max_bytes {
-                    json = candidate;
-                    continue;
-                }
+            if update_if_fits(&receipt, &mut json, max_bytes)? {
+                continue;
             }
             receipt.nodes.pop();
         }

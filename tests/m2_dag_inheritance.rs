@@ -104,7 +104,8 @@ target_ref = "refs/heads/orch/integration"
 fn write_brief(repo_id: &str, objective: &str) -> TaskBrief {
     TaskBrief {
         schema_version: 1,
-        repo_id: repo_id.to_owned(),
+        repo_id: Some(repo_id.to_owned()),
+        repo_path: None,
         kind: "fix".to_owned(),
         access: Access::Write,
         objective: objective.to_owned(),
@@ -118,6 +119,7 @@ fn write_brief(repo_id: &str, objective: &str) -> TaskBrief {
         task_deadline_s: Some(120),
         interaction_policy: None,
         second_review: None,
+        auto_merge: None,
         request_id: None,
     }
 }
@@ -129,7 +131,8 @@ fn read_brief(
 ) -> TaskBrief {
     TaskBrief {
         schema_version: 1,
-        repo_id: repo_id.to_owned(),
+        repo_id: Some(repo_id.to_owned()),
+        repo_path: None,
         kind: "recon".to_owned(),
         access: Access::Read,
         objective: objective.to_owned(),
@@ -143,6 +146,7 @@ fn read_brief(
         task_deadline_s: Some(120),
         interaction_policy: None,
         second_review: None,
+        auto_merge: None,
         request_id: None,
     }
 }

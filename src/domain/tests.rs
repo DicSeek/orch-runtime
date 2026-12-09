@@ -70,7 +70,8 @@ fn task_brief_rejects_dot_and_dotdot_path_segments() {
     ] {
         let mut brief = TaskBrief {
             schema_version: 1,
-            repo_id: "orch-pilot".to_owned(),
+            repo_id: Some("orch-pilot".to_owned()),
+            repo_path: None,
             kind: "fix".to_owned(),
             access: Access::Write,
             objective: "test".to_owned(),
@@ -84,6 +85,7 @@ fn task_brief_rejects_dot_and_dotdot_path_segments() {
             task_deadline_s: None,
             interaction_policy: None,
             second_review: None,
+            auto_merge: None,
             request_id: None,
         };
         assert!(
@@ -149,10 +151,7 @@ fn execution_and_finalize_state_transitions() {
 fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
     let mut checks = BTreeMap::new();
     for i in 0..100 {
-        checks.insert(
-            format!("check_{i:03}"),
-            "failed_with_a_very_long_diagnostic_string_to_overflow_3000_bytes".to_owned(),
-        );
+        checks.insert(format!("check_{i:03}"), "驗證結果😀\\\"\n".repeat(20));
     }
     let mut artifacts = BTreeMap::new();
     for i in 0..40 {
@@ -170,6 +169,18 @@ fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
         event_seq: 42,
         acceptance: Acceptance::Fail,
         decision_token: Some("dec_01".to_owned()),
+        merge: MergeReceipt {
+            auto_merged: Some(true),
+            commit_sha: Some("a".repeat(40)),
+            cleanup_state: Some(CleanupState::Removed),
+            diff_stat: Some(DiffSummary {
+                files: 2,
+                added: 85,
+                deleted: 65,
+                net_lines: 20,
+            }),
+            ..MergeReceipt::default()
+        },
         worker: Some(Worker::Sol),
         quality_repairs: Some(2),
         checks,
@@ -195,6 +206,7 @@ fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
     assert!(parsed.truncated);
     assert_eq!(parsed.id, "t_01");
     assert_eq!(parsed.decision_token.as_deref(), Some("dec_01"));
+    assert_eq!(parsed.merge, receipt.merge);
     assert_eq!(parsed.execution_state, ExecutionState::NeedsBrain);
 }
 

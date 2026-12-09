@@ -1,0 +1,286 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use chrono::Utc;
+use serde_json::Value;
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::{
+    acceptance::RealAcceptanceRunner,
+    config::{Config, ConfigError, ConfigurationOwner},
+    executors::{RealHealthChecker, RealWorkerExecutor},
+    git::{self, GitError, GitFinalizeHandler},
+    mcp::{jsonrpc_error, McpServer},
+    platform::{spawn_scheduler, PlatformError, SchedulerProcess, SingleInstanceGuard},
+    scheduler::{AcceptanceRunner, Scheduler},
+    store::{Store, StoreError},
+    submission,
+};
+
+const START_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_POLL: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Error)]
+pub(crate) enum RuntimeError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Platform(#[from] PlatformError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Git(#[from] GitError),
+    #[error("scheduler did not come online; see {}", .0.display())]
+    Startup(PathBuf),
+}
+
+impl RuntimeError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Platform(PlatformError::UnsupportedHostJob) => "unsupported_host_job",
+            Self::Store(StoreError::ConfigurationMismatch(_)) => "configuration_mismatch",
+            _ => "runtime_unavailable",
+        }
+    }
+}
+
+pub(crate) struct RuntimeClient {
+    pub config: Config,
+    pub store: Mutex<Store>,
+    config_path: PathBuf,
+    owner: ConfigurationOwner,
+}
+
+impl RuntimeClient {
+    pub fn open(config_path: &Path, require_existing_db: bool) -> Result<Self, RuntimeError> {
+        let config_path = std::path::absolute(config_path)?;
+        let (config, owner) = ConfigurationOwner::load(&config_path)?;
+        if require_existing_db && !config.runtime.db_path.try_exists()? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "database file does not exist",
+            )
+            .into());
+        }
+        let mut store = Store::open(&config.runtime.db_path)?;
+        store.validate_configuration(&config, &owner)?;
+        store.bind_client_configuration(owner.clone());
+        Ok(Self {
+            config,
+            store: Mutex::new(store),
+            config_path,
+            owner,
+        })
+    }
+
+    pub fn configuration_is_current(&self) -> Result<bool, RuntimeError> {
+        Ok(self
+            .store
+            .lock()
+            .expect("store lock")
+            .validate_configuration(&self.config, &self.owner)?
+            .unwrap_or(true))
+    }
+
+    pub async fn ensure_online(&self) -> Result<(), RuntimeError> {
+        let start = Instant::now();
+        let db_path = &self.config.runtime.db_path;
+        let log = db_path.with_extension("scheduler.log");
+        let previous_heartbeat = self
+            .store
+            .lock()
+            .expect("store lock")
+            .get_heartbeat()?
+            .map(|hb| hb.updated_at);
+        let mut child: Option<SchedulerProcess> = None;
+        loop {
+            match SingleInstanceGuard::acquire(db_path) {
+                Ok(probe) => {
+                    let needs_spawn = match &mut child {
+                        None => true,
+                        Some(child) => match child.try_wait()? {
+                            None => false,
+                            Some(true) => true, // another contender won the mutex
+                            Some(false) => return Err(RuntimeError::Startup(log)),
+                        },
+                    };
+                    if needs_spawn {
+                        require_current_file(&self.config_path, &self.owner)?;
+                        self.configuration_is_current()?;
+                        drop(probe);
+                        child = Some(spawn_scheduler(&self.config_path, &log)?);
+                    }
+                }
+                Err(PlatformError::AlreadyRunning { .. }) => {
+                    let store = self.store.lock().expect("store lock");
+                    if store
+                        .get_heartbeat()?
+                        // Another frontend can briefly hold the mutex while
+                        // probing. Require a new tick from the scheduler.
+                        .is_some_and(|hb| {
+                            hb.is_online() && Some(hb.updated_at) != previous_heartbeat
+                        })
+                    {
+                        store.require_configuration(&self.owner)?;
+                        return Ok(());
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            }
+            if start.elapsed() >= START_TIMEOUT {
+                return Err(RuntimeError::Startup(log));
+            }
+            tokio::time::sleep(CONTROL_POLL).await;
+        }
+    }
+
+    pub async fn call_mcp(&self, req: &Value) -> Result<Option<Value>, RuntimeError> {
+        if req.get("id").is_none() {
+            return Ok(None);
+        }
+        let id = Uuid::new_v4().to_string();
+        loop {
+            self.ensure_online().await?;
+            let result = self
+                .store
+                .lock()
+                .expect("store lock")
+                .queue_mcp_request(&id, req);
+            match result {
+                Ok(()) => break,
+                Err(StoreError::SchedulerOffline) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let mut last_probe = Instant::now();
+        loop {
+            if let Some(response) = self
+                .store
+                .lock()
+                .expect("store lock")
+                .take_mcp_response(&id)?
+            {
+                return Ok(response);
+            }
+            if last_probe.elapsed() >= Duration::from_secs(1) {
+                self.ensure_online().await?;
+                last_probe = Instant::now();
+            }
+            tokio::time::sleep(CONTROL_POLL).await;
+        }
+    }
+}
+
+fn require_current_file(path: &Path, owner: &ConfigurationOwner) -> Result<(), RuntimeError> {
+    let (_, latest) = ConfigurationOwner::load(path)?;
+    if latest != *owner {
+        return Err(StoreError::ConfigurationMismatch(
+            "configuration file changed since it was loaded; restart the client",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_scheduler(path: &Path) -> Result<(), RuntimeError> {
+    let (config, owner) = ConfigurationOwner::load(path)?;
+    let _owner = match SingleInstanceGuard::acquire(&config.runtime.db_path) {
+        Ok(guard) => guard,
+        Err(PlatformError::AlreadyRunning { .. }) => {
+            let store = Store::open(&config.runtime.db_path)?;
+            let matches = store.validate_configuration(&config, &owner)?;
+            if matches != Some(true) && store.get_heartbeat()?.is_some_and(|hb| hb.is_online()) {
+                store.require_configuration(&owner)?;
+            }
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let mut store = Store::open(&config.runtime.db_path)?;
+    store.validate_configuration(&config, &owner)?;
+    let identities = submission::registered_repo_identities(&config).await;
+    require_current_file(path, &owner)?;
+    store.sync_repos_with_identities(&config, &identities, Some(&owner))?;
+    store.recover_on_startup(Utc::now())?;
+    git::reconcile_finalizations(&mut store, &config).await?;
+    store.prune_mcp_responses()?;
+
+    let store = Arc::new(Mutex::new(store));
+    let worker = Arc::new(RealWorkerExecutor::new(Arc::clone(&store), config.clone()));
+    let acceptance = Arc::new(RealAcceptanceRunner::new(
+        Arc::clone(&store),
+        config.clone(),
+    ));
+    let finalize = Arc::new(GitFinalizeHandler::new(
+        Arc::clone(&store),
+        config.clone(),
+        Arc::clone(&acceptance) as Arc<dyn AcceptanceRunner>,
+    ));
+    let health = Arc::new(RealHealthChecker::with_store(
+        config.clone(),
+        Arc::clone(&store),
+    ));
+    let scheduler = Arc::new(
+        Scheduler::new(store, config, worker, acceptance, finalize, health)
+            .with_git_management(true),
+    );
+    let mcp = McpServer::new(Arc::clone(&scheduler));
+    let shutdown = CancellationToken::new();
+    let (scheduler_result, mcp_result) = tokio::join!(
+        async {
+            let result = scheduler
+                .run_online(shutdown.clone(), Some(IDLE_TIMEOUT))
+                .await;
+            shutdown.cancel();
+            result
+        },
+        async {
+            let result = process_mcp_requests(&mcp, &owner.fingerprint, &shutdown).await;
+            if result.is_err() {
+                shutdown.cancel();
+            }
+            result
+        }
+    );
+    scheduler_result?;
+    mcp_result?;
+    Ok(())
+}
+
+async fn process_mcp_requests(
+    mcp: &McpServer,
+    fingerprint: &str,
+    shutdown: &CancellationToken,
+) -> Result<(), StoreError> {
+    let store = mcp.scheduler().store();
+    while !shutdown.is_cancelled() {
+        let request = store.lock().expect("store lock").next_mcp_request()?;
+        if let Some((id, request, accepted_fingerprint)) = request {
+            let response = if accepted_fingerprint.as_deref() == Some(fingerprint) {
+                mcp.handle_request(&request).await
+            } else {
+                request
+                    .get("id")
+                    .map(|id| jsonrpc_error(id.clone(), -32603, "configuration_mismatch"))
+            };
+            store
+                .lock()
+                .expect("store lock")
+                .complete_mcp_request(&id, response)?;
+        } else {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = tokio::time::sleep(CONTROL_POLL) => {}
+            }
+        }
+    }
+    Ok(())
+}

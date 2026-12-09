@@ -102,7 +102,8 @@ fn sample_task_record(access: Access, kind: &str, policy: Option<InteractionPoli
         repo_id: "orch-pilot".to_owned(),
         brief: TaskBrief {
             schema_version: 1,
-            repo_id: "orch-pilot".to_owned(),
+            repo_id: Some("orch-pilot".to_owned()),
+            repo_path: None,
             kind: kind.to_owned(),
             access,
             objective: "fix add bug".to_owned(),
@@ -120,6 +121,7 @@ fn sample_task_record(access: Access, kind: &str, policy: Option<InteractionPoli
             task_deadline_s: Some(120),
             interaction_policy: policy,
             second_review: None,
+            auto_merge: None,
             request_id: None,
         },
         base_oid: "0123456789abcdef0123456789abcdef01234567".to_owned(),

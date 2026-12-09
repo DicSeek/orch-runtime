@@ -1,25 +1,25 @@
 use std::{
-    path::PathBuf,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
     process::ExitCode,
-    sync::{Arc, Mutex},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
-use chrono::Utc;
-use clap::{Parser, Subcommand};
-use serde_json::json;
-use tokio_util::sync::CancellationToken;
+use clap::{Args, Parser, Subcommand};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use uuid::Uuid;
 
 use crate::{
-    acceptance::RealAcceptanceRunner,
     config::Config,
-    domain::CliExitCode,
-    executors::{RealHealthChecker, RealWorkerExecutor},
-    git::{self, GitFinalizeHandler},
-    mcp::McpServer,
-    platform::SingleInstanceGuard,
-    scheduler::{AcceptanceRunner, Scheduler},
+    domain::{AutoMerge, CliExitCode, GraphSpec, TaskBrief},
+    mcp::{jsonrpc_error, serve_stdio_with},
+    receipt::{self, CollectError, CollectedReceipt},
+    runtime::{self, RuntimeClient, RuntimeError},
     store::{Store, StoreError},
+    submission,
 };
 
 #[derive(Debug, Parser)]
@@ -31,20 +31,24 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Start the background scheduler and MCP stdio JSON-RPC 2.0 server.
+    /// Connect MCP stdio to the background scheduler.
     Serve {
         #[arg(long)]
         config: PathBuf,
         #[arg(long, default_value_t = true)]
         stdio: bool,
     },
-    /// Wait read-only for a task to reach a terminal execution state.
+    /// Enqueue a task or DAG, print its ID, then wait and collect the receipt.
+    Run(RunArgs),
+    /// Wait for a task or DAG to settle and optionally collect its receipt.
     Wait {
         id: String,
         #[arg(long)]
         config: PathBuf,
         #[arg(long)]
         timeout: Option<u64>,
+        #[arg(long)]
+        collect: bool,
     },
     /// Read a single task snapshot in read-only mode.
     Status {
@@ -54,226 +58,363 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    #[command(hide = true)]
+    Scheduler {
+        #[arg(long)]
+        config: PathBuf,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    #[arg(long)]
+    config: PathBuf,
+    #[arg(
+        long,
+        conflicts_with = "graph_file",
+        required_unless_present = "graph_file"
+    )]
+    brief_file: Option<PathBuf>,
+    #[arg(long)]
+    graph_file: Option<PathBuf>,
+    #[arg(long)]
+    request_id: String,
+    #[arg(long)]
+    auto_merge_low_risk: bool,
+    #[arg(long, conflicts_with = "graph_file")]
+    repo_path: Option<PathBuf>,
 }
 
 pub async fn run_cli() -> ExitCode {
-    let cli = Cli::parse();
-    match cli.command {
-        Commands::Serve { config, stdio: _ } => run_serve(config).await,
+    match Cli::parse().command {
+        Commands::Serve { config, stdio: _ } => run_serve(&config).await,
+        Commands::Run(args) => run_submission(args).await,
         Commands::Wait {
             id,
             config,
             timeout,
-        } => run_wait(id, config, timeout).await,
+            collect,
+        } => run_wait(&id, &config, timeout, collect).await,
         Commands::Status { id, config, json } => run_status(id, config, json),
-    }
-}
-
-async fn run_serve(config_path: PathBuf) -> ExitCode {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .try_init();
-
-    let cfg = match Config::load(&config_path) {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::error!(error = %err, "failed to load config");
-            return ExitCode::from(CliExitCode::RuntimeUnavailable.code());
-        }
-    };
-
-    let _instance_guard = match SingleInstanceGuard::acquire(&cfg.runtime.db_path) {
-        Ok(guard) => guard,
-        Err(err) => {
-            tracing::error!(error = %err, "failed to acquire single-instance lock");
-            return ExitCode::from(CliExitCode::RuntimeUnavailable.code());
-        }
-    };
-
-    let mut store = match Store::open(&cfg.runtime.db_path) {
-        Ok(s) => s,
-        Err(err) => {
-            tracing::error!(error = %err, "failed to open store");
-            return ExitCode::from(CliExitCode::RuntimeUnavailable.code());
-        }
-    };
-
-    if let Err(err) = store.sync_repos(&cfg) {
-        tracing::error!(error = %err, "failed to sync repos");
-        return ExitCode::from(CliExitCode::RuntimeUnavailable.code());
-    }
-
-    if let Err(err) = store.recover_on_startup(Utc::now()) {
-        tracing::error!(error = %err, "failed startup store recovery");
-        return ExitCode::from(CliExitCode::RuntimeUnavailable.code());
-    }
-
-    if let Err(err) = git::reconcile_finalizations(&mut store, &cfg).await {
-        tracing::error!(error = %err, "failed startup finalization reconciliation");
-        return ExitCode::from(CliExitCode::RuntimeUnavailable.code());
-    }
-
-    let store_arc = Arc::new(Mutex::new(store));
-    let worker_executor = Arc::new(RealWorkerExecutor::new(Arc::clone(&store_arc), cfg.clone()));
-    let acceptance_runner = Arc::new(RealAcceptanceRunner::new(
-        Arc::clone(&store_arc),
-        cfg.clone(),
-    ));
-    let finalize_handler = Arc::new(GitFinalizeHandler::new(
-        Arc::clone(&store_arc),
-        cfg.clone(),
-        Arc::clone(&acceptance_runner) as Arc<dyn AcceptanceRunner>,
-    ));
-    let health_checker = Arc::new(RealHealthChecker::with_store(
-        cfg.clone(),
-        Arc::clone(&store_arc),
-    ));
-
-    let scheduler = Arc::new(
-        Scheduler::new(
-            store_arc,
-            cfg,
-            worker_executor,
-            acceptance_runner,
-            finalize_handler,
-            health_checker,
-        )
-        .with_git_management(true),
-    );
-
-    let shutdown = CancellationToken::new();
-    let sched_clone = Arc::clone(&scheduler);
-    let sched_shutdown = shutdown.clone();
-    let sched_handle = tokio::spawn(async move {
-        let _ = sched_clone.run(sched_shutdown).await;
-    });
-
-    let mcp = McpServer::new(Arc::clone(&scheduler));
-    let serve_result = tokio::select! {
-        res = mcp.serve_stdio() => res,
-        _ = tokio::signal::ctrl_c() => Ok(()),
-    };
-
-    shutdown.cancel();
-    let _ = sched_handle.await;
-
-    match serve_result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            tracing::error!(error = %err, "mcp stdio server exited with error");
-            ExitCode::from(CliExitCode::RuntimeUnavailable.code())
-        }
-    }
-}
-
-async fn run_wait(id: String, config_path: PathBuf, timeout_s: Option<u64>) -> ExitCode {
-    let cfg = match Config::load(&config_path) {
-        Ok(c) => c,
-        Err(err) => {
-            println!(
-                "{}",
-                json!({"error": "runtime_unavailable", "detail": err.to_string()})
-            );
-            return ExitCode::from(CliExitCode::RuntimeUnavailable.code());
-        }
-    };
-
-    if !cfg.runtime.db_path.exists() {
-        println!(
-            "{}",
-            json!({"error": "runtime_unavailable", "detail": "database file does not exist"})
-        );
-        return ExitCode::from(CliExitCode::RuntimeUnavailable.code());
-    }
-
-    let store = match Store::open_readonly(&cfg.runtime.db_path) {
-        Ok(s) => s,
-        Err(err) => {
-            println!(
-                "{}",
-                json!({"error": "runtime_unavailable", "detail": err.to_string()})
-            );
-            return ExitCode::from(CliExitCode::RuntimeUnavailable.code());
-        }
-    };
-
-    let started = Instant::now();
-    let interval = Duration::from_millis(cfg.runtime.wait_interval_ms.max(25));
-
-    loop {
-        match store.get_task(&id) {
-            Ok(snap) => {
-                if let Some(exit) = CliExitCode::for_execution_state(snap.execution_state) {
-                    println!(
-                        "{}",
-                        json!({
-                            "id": snap.id,
-                            "execution_state": snap.execution_state,
-                            "finalize_state": snap.finalize_state,
-                            "reason_code": snap.reason_code,
-                            "event_seq": snap.last_event_seq
-                        })
-                    );
-                    return ExitCode::from(exit.code());
-                }
+        Commands::Scheduler { config } => {
+            let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+            let _ = tracing_subscriber::fmt()
+                .with_writer(io::stderr)
+                .with_env_filter(filter)
+                .try_init();
+            match runtime::run_scheduler(&config).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => stderr_error(err.code(), err),
             }
-            Err(StoreError::NotFound { .. }) => match store.get_graph_record(&id) {
-                Ok(graph) => {
-                    if let Some(exit) = CliExitCode::for_execution_state(graph.execution_state) {
-                        println!(
-                            "{}",
-                            json!({
-                                "id": graph.id,
-                                "execution_state": graph.execution_state,
-                                "finalize_state": graph.finalize_state,
-                                "reason_code": graph.reason_code,
-                                "event_seq": graph.last_event_seq
-                            })
-                        );
-                        return ExitCode::from(exit.code());
-                    }
-                }
-                Err(StoreError::NotFound { .. }) => {
-                    println!("{}", json!({"error": "not_found", "id": id}));
-                    return ExitCode::from(CliExitCode::NotFound.code());
-                }
+        }
+    }
+}
+
+async fn run_serve(config: &Path) -> ExitCode {
+    let client = match RuntimeClient::open(config, false) {
+        Ok(client) => client,
+        Err(err) => return stderr_error(err.code(), err),
+    };
+    if let Err(err) = client.ensure_online().await {
+        return stderr_error(err.code(), err);
+    }
+    let serve = serve_stdio_with(|req| {
+        let client = &client;
+        async move {
+            match client.call_mcp(&req).await {
+                Ok(resp) => resp,
                 Err(err) => {
-                    println!(
-                        "{}",
-                        json!({"error": "runtime_unavailable", "detail": err.to_string()})
-                    );
-                    return ExitCode::from(CliExitCode::RuntimeUnavailable.code());
+                    eprintln!("{err}");
+                    req.get("id")
+                        .map(|id| jsonrpc_error(id.clone(), -32603, err.code()))
                 }
-            },
-            Err(err) => {
-                println!(
-                    "{}",
-                    json!({"error": "runtime_unavailable", "detail": err.to_string()})
-                );
-                return ExitCode::from(CliExitCode::RuntimeUnavailable.code());
             }
         }
-
-        if let Ok(Some(hb)) = store.get_heartbeat() {
-            let stale = (Utc::now() - hb.updated_at).num_seconds() > 30;
-            if hb.status == "stopped" || stale {
-                println!("{}", json!({"error": "runtime_unavailable", "id": id}));
-                return ExitCode::from(CliExitCode::RuntimeUnavailable.code());
-            }
-        }
-
-        if let Some(secs) = timeout_s {
-            if started.elapsed() >= Duration::from_secs(secs) {
-                println!("{}", json!({"error": "wait_timeout", "id": id}));
-                return ExitCode::from(CliExitCode::WaitTimeout.code());
-            }
-        }
-
-        tokio::time::sleep(interval).await;
+    });
+    match tokio::select! {
+        res = serve => res,
+        _ = tokio::signal::ctrl_c() => Ok(()),
+    } {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => stderr_error("runtime_unavailable", err),
     }
+}
+
+enum Submission {
+    Task(TaskBrief),
+    Graph(GraphSpec),
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let bytes = fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    serde_json::from_slice(&bytes).map_err(|err| format!("{}: {err}", path.display()))
+}
+
+fn read_submission(args: &RunArgs, request: Uuid) -> Result<Submission, String> {
+    let request = request.to_string();
+    if let Some(file) = &args.graph_file {
+        let mut graph: GraphSpec = read_json(file)?;
+        submission::normalize_request_id(&request, graph.request_id.as_deref())
+            .map_err(|err| err.to_string())?;
+        if args.auto_merge_low_risk {
+            graph.auto_merge = Some(AutoMerge::LowRisk);
+        }
+        Ok(Submission::Graph(graph))
+    } else {
+        let mut brief: TaskBrief = read_json(args.brief_file.as_deref().expect("clap checked"))?;
+        submission::normalize_request_id(&request, brief.request_id.as_deref())
+            .map_err(|err| err.to_string())?;
+        if let Some(path) = &args.repo_path {
+            if brief.repo_path.as_ref().is_some_and(|other| path != other) {
+                return Err("manifest repo_path must match --repo-path".to_owned());
+            }
+            brief.repo_path = Some(path.clone());
+        }
+        if args.auto_merge_low_risk {
+            brief.auto_merge = Some(AutoMerge::LowRisk);
+        }
+        Ok(Submission::Task(brief))
+    }
+}
+
+async fn run_submission(args: RunArgs) -> ExitCode {
+    let request = match Uuid::parse_str(&args.request_id) {
+        Ok(uuid) => uuid,
+        Err(err) => return stderr_error("invalid_request_id", err),
+    };
+    let submission = match read_submission(&args, request) {
+        Ok(submission) => submission,
+        Err(err) => return stderr_error("validation_error", err),
+    };
+    let client = match RuntimeClient::open(&args.config, false) {
+        Ok(client) => client,
+        Err(err) => return stderr_error(err.code(), err),
+    };
+    let request_id = request.to_string();
+    let (id, id_field) = loop {
+        if let Err(err) = client.ensure_online().await {
+            return stderr_error(err.code(), err);
+        }
+        let enqueued = match &submission {
+            Submission::Task(brief) => {
+                submission::enqueue_task(&client.store, &client.config, &request_id, brief)
+                    .await
+                    .map(|outcome| (outcome.receipt.id, "task_id"))
+            }
+            Submission::Graph(graph) => {
+                submission::enqueue_graph(&client.store, &client.config, &request_id, graph)
+                    .map(|outcome| (outcome.graph_id, "graph_id"))
+            }
+        };
+        match enqueued {
+            Ok(queued) => break queued,
+            Err(StoreError::SchedulerOffline) => continue,
+            Err(err @ StoreError::ConfigurationMismatch(_)) => {
+                let err = RuntimeError::from(err);
+                return stderr_error(err.code(), err);
+            }
+            Err(err @ StoreError::UnknownRepo(_)) => return stderr_error("unknown_repo", err),
+            Err(err @ StoreError::IdempotencyConflict { .. }) => {
+                return stderr_error("idempotency_conflict", err)
+            }
+            Err(err @ (StoreError::Validation(_) | StoreError::InvalidRepository(_))) => {
+                return stderr_error("validation_error", err)
+            }
+            Err(err) => return stderr_error("enqueue_failed", err),
+        }
+    };
+    if let Err(err) = write_line(&format!(
+        r#"{{"{id_field}":{},"status":"queued"}}"#,
+        json!(id)
+    )) {
+        return stderr_error("stdout_unavailable", err);
+    }
+    match wait_for(&client.store, &client.config, &id, None, Some(&client)).await {
+        Ok((exit, json)) => write_result(exit, &json),
+        Err(err) => {
+            eprintln!("{}", err.json);
+            ExitCode::from(err.exit.code())
+        }
+    }
+}
+
+async fn run_wait(id: &str, config_path: &Path, timeout_s: Option<u64>, collect: bool) -> ExitCode {
+    let result = async {
+        if collect {
+            let client = RuntimeClient::open(config_path, true).map_err(WaitError::runtime)?;
+            return wait_for(&client.store, &client.config, id, timeout_s, Some(&client)).await;
+        }
+        let cfg = Config::load(config_path).map_err(WaitError::unavailable)?;
+        if !cfg.runtime.db_path.exists() {
+            return Err(WaitError::unavailable("database file does not exist"));
+        }
+        let store = Store::open_readonly(&cfg.runtime.db_path).map_err(WaitError::unavailable)?;
+        wait_for(&Mutex::new(store), &cfg, id, timeout_s, None).await
+    }
+    .await;
+    match result {
+        Ok((exit, json)) => write_result(exit, &json),
+        Err(err) => write_result(err.exit, &err.json.to_string()),
+    }
+}
+
+struct WaitError {
+    exit: CliExitCode,
+    json: Value,
+}
+
+impl WaitError {
+    fn runtime(err: RuntimeError) -> Self {
+        Self {
+            exit: CliExitCode::RuntimeUnavailable,
+            json: json!({"error": err.code(), "detail": err.to_string()}),
+        }
+    }
+
+    fn unavailable(err: impl ToString) -> Self {
+        Self {
+            exit: CliExitCode::RuntimeUnavailable,
+            json: json!({"error": "runtime_unavailable", "detail": err.to_string()}),
+        }
+    }
+
+    fn for_id(exit: CliExitCode, error: &str, id: &str) -> Self {
+        Self {
+            exit,
+            json: json!({"error": error, "id": id}),
+        }
+    }
+}
+
+async fn wait_for(
+    store: &Mutex<Store>,
+    cfg: &Config,
+    id: &str,
+    timeout_s: Option<u64>,
+    client: Option<&RuntimeClient>,
+) -> Result<(CliExitCode, String), WaitError> {
+    let started = Instant::now();
+    let mut next_probe = started;
+    let interval = Duration::from_millis(cfg.runtime.wait_interval_ms.max(25));
+    loop {
+        let observed = if let Some(client) = client {
+            if client
+                .configuration_is_current()
+                .map_err(WaitError::runtime)?
+            {
+                receipt::collect(store, id, None, true).await
+            } else {
+                Err(CollectError::NotReady)
+            }
+        } else {
+            observe(store, id)
+        };
+        match observed {
+            Ok(receipt) => {
+                let exit = CliExitCode::for_execution_state(receipt.execution_state)
+                    .expect("terminal receipt");
+                return Ok((exit, receipt.json));
+            }
+            Err(CollectError::NotReady) => {}
+            Err(CollectError::NotFound) => {
+                return Err(WaitError::for_id(CliExitCode::NotFound, "not_found", id))
+            }
+            Err(err) => return Err(WaitError::unavailable(err)),
+        }
+        if client.is_none() {
+            let heartbeat = store
+                .lock()
+                .expect("store lock")
+                .get_heartbeat()
+                .map_err(WaitError::unavailable)?;
+            if heartbeat.is_some_and(|hb| hb.status == "stopped" || hb.is_stale()) {
+                return Err(WaitError::for_id(
+                    CliExitCode::RuntimeUnavailable,
+                    "runtime_unavailable",
+                    id,
+                ));
+            }
+        }
+        let remaining =
+            timeout_s.map(|seconds| Duration::from_secs(seconds).saturating_sub(started.elapsed()));
+        let timed_out = || WaitError::for_id(CliExitCode::WaitTimeout, "wait_timeout", id);
+        if remaining.is_some_and(|duration| duration.is_zero()) {
+            return Err(timed_out());
+        }
+        if let Some(client) = client.filter(|_| Instant::now() >= next_probe) {
+            let online = client.ensure_online();
+            match remaining {
+                Some(budget) => tokio::time::timeout(budget, online)
+                    .await
+                    .map_err(|_| timed_out())?,
+                None => online.await,
+            }
+            .map_err(WaitError::runtime)?;
+            next_probe = Instant::now() + Duration::from_secs(1);
+            continue;
+        }
+        tokio::time::sleep(remaining.map_or(interval, |duration| interval.min(duration))).await;
+    }
+}
+
+fn observe(store: &Mutex<Store>, id: &str) -> Result<CollectedReceipt, CollectError> {
+    let store = store.lock().expect("store lock");
+    let (execution_state, finalize_state, reason_code, event_seq) = match store.get_task_record(id)
+    {
+        Ok(task) => {
+            if !task.execution_state.is_terminal() || receipt::auto_merge_pending(&store, &task)? {
+                return Err(CollectError::NotReady);
+            }
+            let task = store.get_task(id)?;
+            (
+                task.execution_state,
+                task.finalize_state,
+                task.reason_code,
+                task.last_event_seq,
+            )
+        }
+        Err(StoreError::NotFound { .. }) => match store.get_graph_record(id) {
+            Ok(graph) => (
+                graph.execution_state,
+                graph.finalize_state,
+                graph.reason_code,
+                graph.last_event_seq,
+            ),
+            Err(StoreError::NotFound { .. }) => return Err(CollectError::NotFound),
+            Err(err) => return Err(err.into()),
+        },
+        Err(err) => return Err(err.into()),
+    };
+    if !execution_state.is_terminal() {
+        return Err(CollectError::NotReady);
+    }
+    Ok(CollectedReceipt {
+        execution_state,
+        json: json!({
+            "id": id, "execution_state": execution_state, "finalize_state": finalize_state,
+            "reason_code": reason_code, "event_seq": event_seq,
+        })
+        .to_string(),
+    })
+}
+
+fn write_line(json: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{json}")?;
+    out.flush()
+}
+
+fn write_result(exit: CliExitCode, json: &str) -> ExitCode {
+    match write_line(json) {
+        Ok(()) => ExitCode::from(exit.code()),
+        Err(err) => stderr_error("stdout_unavailable", err),
+    }
+}
+
+fn stderr_error(code: &str, err: impl ToString) -> ExitCode {
+    eprintln!("{}", json!({"error": code, "detail": err.to_string()}));
+    ExitCode::from(CliExitCode::RuntimeUnavailable.code())
 }
 
 fn run_status(id: String, config_path: PathBuf, as_json: bool) -> ExitCode {

@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -13,12 +14,20 @@ use uuid::Uuid;
 use crate::{
     config::Config,
     domain::{Access, CleanupAction, CleanupState, DiffSummary, FinalizeAction, FinalizeState},
-    platform::{run_command_in_job, CommandSpec, PlatformError},
+    platform::{directory_identity, run_command_in_job, CommandOutput, CommandSpec, PlatformError},
     scheduler::{AcceptanceRunner, BoxFuture, FinalizeHandler, FinalizeOutcome},
     store::{
         GraphDecisionBinding, GraphRecord, NewFinalizationRecord, Store, StoreError, TaskRecord,
+        WorktreeRecord,
     },
 };
+
+pub use phase2::INTEGRATION_REF;
+pub(crate) use phase2::{
+    align_baseline, commit_is_ancestor, committed_diff, identify_repo, inspect_repo, is_adhoc_ref,
+    seed_adhoc_ref, verify_whitespace, ZERO_OID,
+};
+use phase2::{ensure_direct_ref, git_output, run_git_exact, update_ref_cas};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const ORCH_GIT_AUTHOR_NAME: &str = "OrchRuntime";
@@ -100,24 +109,21 @@ fn git_identity_env() -> BTreeMap<String, String> {
 }
 
 async fn run_git(cwd: &Path, args: Vec<String>, with_identity: bool) -> Result<Vec<u8>, GitError> {
-    let mut spec = CommandSpec::new("git", args.clone(), cwd);
-    if with_identity {
-        spec.env = git_identity_env();
-    } else {
-        spec.env
-            .insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
-    }
-    let out = run_command_in_job(spec, GIT_TIMEOUT, CancellationToken::new()).await?;
+    let out = git_output(cwd, &args, with_identity).await?;
     if !out.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let detail = if stderr.is_empty() { stdout } else { stderr };
-        return Err(GitError::CommandFailed {
-            args: args.join(" "),
-            detail,
-        });
+        return Err(git_failure(&args, &out));
     }
     Ok(out.stdout)
+}
+
+fn git_failure(args: &[String], out: &CommandOutput) -> GitError {
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let detail = if stderr.is_empty() { stdout } else { stderr };
+    GitError::CommandFailed {
+        args: args.join(" "),
+        detail,
+    }
 }
 
 pub fn is_valid_oid(oid: &str) -> bool {
@@ -146,14 +152,13 @@ pub async fn ensure_ref_not_checked_out(
     repo_root: &Path,
     target_ref: &str,
 ) -> Result<(), GitError> {
-    let stdout = run_git(
+    let stdout = run_git_exact(
         repo_root,
         vec![
             "worktree".to_owned(),
             "list".to_owned(),
             "--porcelain".to_owned(),
         ],
-        false,
     )
     .await?;
     let text = String::from_utf8_lossy(&stdout);
@@ -175,11 +180,9 @@ pub async fn ensure_ref_not_checked_out(
     Ok(())
 }
 
-pub async fn git_add_task_worktree(
-    repo_root: &Path,
+pub(crate) fn task_worktree_location(
     worktree_root: &Path,
     task_id: &str,
-    base_oid: &str,
 ) -> Result<(String, PathBuf), GitError> {
     if task_id.is_empty()
         || task_id.contains(['/', '\\', ':', '\0'])
@@ -188,13 +191,21 @@ pub async fn git_add_task_worktree(
     {
         return Err(GitError::InvalidPath(task_id.to_owned()));
     }
+    Ok((format!("orch/{task_id}"), worktree_root.join(task_id)))
+}
+
+pub async fn git_add_task_worktree(
+    repo_root: &Path,
+    worktree_root: &Path,
+    task_id: &str,
+    base_oid: &str,
+) -> Result<(String, PathBuf), GitError> {
+    let (branch_name, worktree_path) = task_worktree_location(worktree_root, task_id)?;
     if !is_valid_oid(base_oid) {
         return Err(GitError::InvalidOid(base_oid.to_owned()));
     }
 
     fs::create_dir_all(worktree_root)?;
-    let worktree_path = worktree_root.join(task_id);
-    let branch_name = format!("orch/{task_id}");
 
     run_git(
         repo_root,
@@ -456,12 +467,109 @@ pub async fn remove_task_worktree(
     worktree_path: &Path,
     task_id: &str,
 ) -> CleanupState {
-    if !is_strictly_within_root(worktree_root, worktree_path) {
-        return CleanupState::CleanupPending;
+    cleanup_result(
+        remove_owned_worktree(
+            repo_root,
+            worktree_root,
+            worktree_path,
+            task_id,
+            None,
+            None,
+            |_| Ok(()),
+        )
+        .await,
+    )
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+struct WorktreeCleanupEvidence {
+    directory_id: String,
+    repo_identity: String,
+    branch_oid: String,
+    git_file: String,
+}
+
+async fn remove_owned_worktree(
+    repo_root: &Path,
+    worktree_root: &Path,
+    worktree_path: &Path,
+    task_id: &str,
+    recorded_head: Option<&str>,
+    evidence: Option<&WorktreeCleanupEvidence>,
+    save_evidence: impl FnOnce(&WorktreeCleanupEvidence) -> Result<(), StoreError>,
+) -> Result<(), GitError> {
+    let (branch, expected_path) = task_worktree_location(worktree_root, task_id)?;
+    let path_identity = normalize_cmp_path(worktree_path);
+    let invalid_path = || GitError::InvalidPath(worktree_path.display().to_string());
+    let exists = worktree_path.try_exists()?;
+    if path_identity != normalize_cmp_path(&expected_path)
+        || !is_strictly_within_root(worktree_root, worktree_path)
+        || fs::symlink_metadata(worktree_path).is_ok_and(|m| m.is_symlink())
+    {
+        return Err(invalid_path());
+    }
+    if exists
+        && normalize_cmp_path(&fs::canonicalize(worktree_path)?)
+            != normalize_cmp_path(&fs::canonicalize(worktree_root)?.join(task_id))
+    {
+        return Err(invalid_path());
     }
 
-    if worktree_path.exists() {
-        let remove_res = run_git(
+    let branch_ref = format!("refs/heads/{branch}");
+    let entries = run_git_exact(
+        repo_root,
+        ["worktree", "list", "--porcelain", "-z"]
+            .map(str::to_owned)
+            .to_vec(),
+    )
+    .await?;
+    let entries = std::str::from_utf8(&entries).map_err(|_| invalid_path())?;
+    let mut matching = entries.split("\0\0").enumerate().filter(|(_, entry)| {
+        entry
+            .split('\0')
+            .next()
+            .and_then(|line| line.strip_prefix("worktree "))
+            .is_some_and(|path| normalize_cmp_path(Path::new(path)) == path_identity)
+    });
+    let git_file = worktree_path.join(".git");
+    let mut expected_oid = evidence
+        .map(|saved| saved.branch_oid.as_str())
+        .or(recorded_head);
+    if let Some((index, entry)) = matching.next() {
+        let attributes = || entry.split('\0');
+        let oid = attributes()
+            .find_map(|line| line.strip_prefix("HEAD "))
+            .filter(|oid| is_valid_oid(oid))
+            .ok_or_else(invalid_path)?;
+        if index == 0
+            || matching.next().is_some()
+            || !attributes().any(|line| line.strip_prefix("branch ") == Some(branch_ref.as_str()))
+            || attributes().any(|line| line == "locked" || line.starts_with("locked "))
+            || evidence.is_some_and(|saved| saved.branch_oid != oid)
+        {
+            return Err(invalid_path());
+        }
+        expected_oid = Some(oid);
+        if exists {
+            let repo = identify_repo(repo_root).await?;
+            let current = WorktreeCleanupEvidence {
+                directory_id: directory_identity(worktree_path)?,
+                repo_identity: repo.identity,
+                branch_oid: oid.to_owned(),
+                git_file: fs::read_to_string(&git_file)?,
+            };
+            if identify_repo(worktree_path).await?.identity != current.repo_identity
+                || evidence.is_some_and(|saved| saved != &current)
+            {
+                return Err(invalid_path());
+            }
+            if evidence.is_none() {
+                // Git can drop its registration even when a Windows handle
+                // keeps part of the directory on disk.
+                save_evidence(&current)?;
+            }
+        }
+        run_git(
             repo_root,
             vec![
                 "worktree".to_owned(),
@@ -471,46 +579,66 @@ pub async fn remove_task_worktree(
             ],
             false,
         )
-        .await;
-        if remove_res.is_err() || worktree_path.exists() {
-            return CleanupState::CleanupPending;
+        .await?;
+    } else if let Some(saved) = evidence {
+        if identify_repo(repo_root).await?.identity != saved.repo_identity {
+            return Err(invalid_path());
         }
+        if exists {
+            if directory_identity(worktree_path)? != saved.directory_id {
+                return Err(invalid_path());
+            }
+            match fs::read_to_string(&git_file) {
+                Ok(contents) if contents == saved.git_file => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(invalid_path()),
+            }
+            fs::remove_dir_all(worktree_path)?;
+        }
+    } else if exists {
+        return Err(invalid_path());
+    }
+    if worktree_path.try_exists()? {
+        return Err(invalid_path());
     }
 
-    let _ = run_git(
-        repo_root,
-        vec!["worktree".to_owned(), "prune".to_owned()],
-        false,
-    )
-    .await;
-
-    let branch_ref = format!("refs/heads/orch/{task_id}");
-    let ref_exists = run_git(
-        repo_root,
-        vec![
-            "show-ref".to_owned(),
-            "--verify".to_owned(),
-            "--quiet".to_owned(),
-            branch_ref.clone(),
-        ],
-        false,
-    )
-    .await
-    .is_ok();
-
-    if ref_exists
-        && run_git(
-            repo_root,
-            vec!["update-ref".to_owned(), "-d".to_owned(), branch_ref],
-            false,
-        )
-        .await
-        .is_err()
-    {
-        return CleanupState::CleanupPending;
+    let args = ["show-ref", "--verify", "--quiet", &branch_ref].map(str::to_owned);
+    let reference = git_output(repo_root, &args, false).await?;
+    if !reference.success() {
+        return if reference.exit_code == Some(1)
+            && !reference.timed_out
+            && !reference.canceled
+            && reference.stderr.is_empty()
+        {
+            Ok(())
+        } else {
+            Err(git_failure(&args, &reference))
+        };
     }
+    ensure_direct_ref(repo_root, &branch_ref).await?;
+    let oid = resolve_oid(repo_root, &branch_ref).await?;
+    if expected_oid.is_some_and(|expected| oid != expected) {
+        return Err(GitError::InvalidOid(oid));
+    }
+    ensure_ref_not_checked_out(repo_root, &branch_ref).await?;
+    run_git(
+        repo_root,
+        ["update-ref", "--no-deref", "-d", &branch_ref, &oid]
+            .map(str::to_owned)
+            .to_vec(),
+        false,
+    )
+    .await?;
+    Ok(())
+}
 
-    CleanupState::Removed
+fn cleanup_result(result: Result<(), GitError>) -> CleanupState {
+    if let Err(err) = result {
+        tracing::debug!(%err, "task worktree cleanup pending");
+        CleanupState::CleanupPending
+    } else {
+        CleanupState::Removed
+    }
 }
 
 fn normalize_cmp_path(p: &Path) -> String {
@@ -549,42 +677,79 @@ pub async fn cleanup_task_worktree_guarded(
     config: &Config,
     task_id: &str,
 ) -> CleanupState {
-    let has_leases = {
-        let Ok(guard) = store.lock() else {
+    let key = format!("task_worktree_cleanup:{task_id}");
+    let (wt, repo_cfg, saved) = {
+        let Ok(mut guard) = store.lock() else {
             return CleanupState::CleanupPending;
         };
-        guard.has_active_read_leases(task_id).unwrap_or(true)
-    };
-    if has_leases {
-        if let Ok(mut guard) = store.lock() {
+        if guard.has_active_read_leases(task_id).unwrap_or(true) {
             let _ = guard.update_worktree_cleanup(task_id, CleanupState::CleanupPending, None);
+            return CleanupState::CleanupPending;
         }
-        return CleanupState::CleanupPending;
-    }
-
-    let wt_opt = {
-        let Ok(guard) = store.lock() else {
+        let wt = match guard.get_task_worktree(task_id) {
+            Ok(Some(wt)) => wt,
+            Ok(None) => return CleanupState::Removed,
+            Err(_) => return CleanupState::CleanupPending,
+        };
+        let Ok(repo) = guard.resolve_repo_config(&wt.repo_id) else {
             return CleanupState::CleanupPending;
         };
-        guard.get_task_worktree(task_id).ok().flatten()
+        let Ok(saved) = guard.get_runtime_kv(&key) else {
+            return CleanupState::CleanupPending;
+        };
+        (wt, repo, saved)
     };
-    let Some(wt) = wt_opt else {
-        return CleanupState::Removed;
-    };
-    let Some(repo_cfg) = config.repos.get(&wt.repo_id) else {
-        return CleanupState::CleanupPending;
-    };
-    let state = remove_task_worktree(
-        &repo_cfg.root,
-        &config.runtime.worktree_root,
-        Path::new(&wt.root_path),
-        task_id,
-    )
+    let state = cleanup_recorded_worktree(config, &repo_cfg.root, &wt, saved.as_deref(), |value| {
+        store
+            .lock()
+            .expect("store lock")
+            .set_runtime_kv(&key, Some(value))
+    })
     .await;
     if let Ok(mut guard) = store.lock() {
         let _ = guard.update_worktree_cleanup(task_id, state, None);
+        if state == CleanupState::Removed {
+            let _ = guard.set_runtime_kv(&key, None);
+        }
     }
     state
+}
+
+async fn cleanup_recorded_worktree(
+    config: &Config,
+    repo_root: &Path,
+    worktree: &WorktreeRecord,
+    saved: Option<&str>,
+    persist: impl FnOnce(&str) -> Result<(), StoreError>,
+) -> CleanupState {
+    if worktree.cleanup_state == CleanupState::Removed {
+        return CleanupState::Removed;
+    }
+    let path = Path::new(&worktree.root_path);
+    let artifacts = config.runtime.artifact_root.join(&worktree.task_id);
+    let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let canonical_artifacts = fs::canonicalize(&artifacts).unwrap_or(artifacts);
+    if normalize_cmp_path(&canonical_artifacts) == normalize_cmp_path(&canonical_path)
+        || is_strictly_within_root(path, &canonical_artifacts)
+    {
+        return CleanupState::CleanupPending;
+    }
+    let evidence = match saved.map(serde_json::from_str).transpose() {
+        Ok(evidence) => evidence,
+        Err(_) => return CleanupState::CleanupPending,
+    };
+    cleanup_result(
+        remove_owned_worktree(
+            repo_root,
+            &config.runtime.worktree_root,
+            path,
+            &worktree.task_id,
+            Some(worktree.head_oid.as_deref().unwrap_or(&worktree.base_oid)),
+            evidence.as_ref(),
+            |value| persist(&serde_json::to_string(value)?),
+        )
+        .await,
+    )
 }
 
 pub struct GitFinalizeHandler {
@@ -604,15 +769,6 @@ impl GitFinalizeHandler {
             config,
             acceptance_runner,
         }
-    }
-
-    fn resolve_task_worktree_path(&self, task_id: &str) -> PathBuf {
-        if let Ok(store) = self.store.lock() {
-            if let Ok(Some(wt)) = store.get_task_worktree(task_id) {
-                return PathBuf::from(wt.root_path);
-            }
-        }
-        self.config.runtime.worktree_root.join(task_id)
     }
 
     async fn cleanup_integ_worktree(repo_root: &Path, integ_path: &Path) {
@@ -638,17 +794,23 @@ impl GitFinalizeHandler {
     }
 }
 
-impl FinalizeHandler for GitFinalizeHandler {
-    fn finalize<'a>(
+impl GitFinalizeHandler {
+    fn finalize_task_attempt<'a>(
         &'a self,
         task: &'a TaskRecord,
         action: FinalizeAction,
         cleanup: CleanupAction,
         target_ref: &'a str,
         target_oid: &'a str,
+        automatic: bool,
     ) -> BoxFuture<'a, FinalizeOutcome> {
         Box::pin(async move {
-            let Some(repo_cfg) = self.config.repos.get(&task.repo_id) else {
+            let repo_cfg = self
+                .store
+                .lock()
+                .expect("store lock")
+                .resolve_repo_config(&task.repo_id);
+            let Ok(repo_cfg) = repo_cfg else {
                 return FinalizeOutcome {
                     success: false,
                     new_oid: None,
@@ -656,31 +818,26 @@ impl FinalizeHandler for GitFinalizeHandler {
                     reason_code: "unknown_repo".to_owned(),
                 };
             };
+            if automatic
+                && (repo_cfg.target_ref != INTEGRATION_REF
+                    || target_ref != INTEGRATION_REF
+                    || task.graph_id.is_some())
+            {
+                return FinalizeOutcome {
+                    success: false,
+                    new_oid: None,
+                    cleanup_state: task.cleanup_state,
+                    reason_code: "target_ref_not_authorized".to_owned(),
+                };
+            }
             let repo_root = &repo_cfg.root;
             let worktree_root = &self.config.runtime.worktree_root;
-            let task_worktree_path = self.resolve_task_worktree_path(&task.id);
 
             if action == FinalizeAction::Discard {
                 let cleanup_state = match cleanup {
                     CleanupAction::Retain => CleanupState::Retained,
                     CleanupAction::Remove => {
-                        let leased = self
-                            .store
-                            .lock()
-                            .ok()
-                            .and_then(|s| s.has_active_read_leases(&task.id).ok())
-                            .unwrap_or(true);
-                        if leased {
-                            CleanupState::CleanupPending
-                        } else {
-                            remove_task_worktree(
-                                repo_root,
-                                worktree_root,
-                                &task_worktree_path,
-                                &task.id,
-                            )
-                            .await
-                        }
+                        cleanup_task_worktree_guarded(&self.store, &self.config, &task.id).await
                     }
                 };
                 if let Ok(mut store) = self.store.lock() {
@@ -714,6 +871,14 @@ impl FinalizeHandler for GitFinalizeHandler {
                 };
             }
 
+            if ensure_direct_ref(repo_root, target_ref).await.is_err() {
+                return FinalizeOutcome {
+                    success: false,
+                    new_oid: None,
+                    cleanup_state: task.cleanup_state,
+                    reason_code: "target_ref_not_direct".to_owned(),
+                };
+            }
             if ensure_ref_not_checked_out(repo_root, target_ref)
                 .await
                 .is_err()
@@ -753,17 +918,21 @@ impl FinalizeHandler for GitFinalizeHandler {
 
             let fin_id = {
                 let mut store = self.store.lock().expect("store lock");
-                match store.begin_finalization(&NewFinalizationRecord {
-                    task_id: task.id.clone(),
-                    approved_digest: candidate_oid.clone(),
-                    action: FinalizeAction::Merge,
-                    target_ref: target_ref.to_owned(),
-                    old_oid: target_oid.to_owned(),
-                    new_oid: None,
-                    phase: FinalizeState::Merging.as_str().to_owned(),
-                    cleanup_state: task.cleanup_state,
-                    reason_code: Some("merging".to_owned()),
-                }) {
+                match store.begin_task_finalization(
+                    &NewFinalizationRecord {
+                        task_id: task.id.clone(),
+                        approved_digest: candidate_oid.clone(),
+                        action: FinalizeAction::Merge,
+                        target_ref: target_ref.to_owned(),
+                        old_oid: target_oid.to_owned(),
+                        new_oid: None,
+                        phase: FinalizeState::Merging.as_str().to_owned(),
+                        cleanup_state: task.cleanup_state,
+                        reason_code: Some("merging".to_owned()),
+                    },
+                    automatic,
+                    cleanup == CleanupAction::Remove,
+                ) {
                     Ok(id) => id,
                     Err(_) => {
                         return FinalizeOutcome {
@@ -910,7 +1079,45 @@ impl FinalizeHandler for GitFinalizeHandler {
                 let _ = store.set_runtime_kv(&integ_kv_key, None);
             }
 
-            if !acceptance.passed {
+            let verified = if automatic && acceptance.passed {
+                let validated_head = resolve_oid(&integ_path, "HEAD").await.ok();
+                let planned_tree = resolve_oid(&integ_path, &format!("{planned_new_oid}^{{tree}}"))
+                    .await
+                    .ok();
+                let candidate_tree = resolve_oid(repo_root, &format!("{candidate_oid}^{{tree}}"))
+                    .await
+                    .ok();
+                let clean = run_git_exact(
+                    &integ_path,
+                    ["diff", "--no-ext-diff", "--quiet", &planned_new_oid, "--"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                )
+                .await
+                .is_ok();
+                repo_cfg.checks.keys().all(|id| {
+                    acceptance
+                        .checks_summary
+                        .get(id)
+                        .is_some_and(|status| status == "pass")
+                }) && validated_head.as_deref() == Some(planned_new_oid.as_str())
+                    && planned_tree.is_some()
+                    && planned_tree == candidate_tree
+                    && clean
+            } else if acceptance.passed && is_adhoc_ref(&repo_cfg.target_ref) {
+                verify_whitespace(
+                    &integ_path,
+                    target_oid,
+                    Some(&planned_new_oid),
+                    Duration::from_secs(self.config.runtime.validator_timeout_s),
+                    CancellationToken::new(),
+                )
+                .await
+                .is_ok()
+            } else {
+                acceptance.passed
+            };
+            if !verified {
                 Self::cleanup_integ_worktree(repo_root, &integ_path).await;
                 let mut store = self.store.lock().expect("store lock");
                 let _ = store.complete_finalization(
@@ -976,20 +1183,19 @@ impl FinalizeHandler for GitFinalizeHandler {
                 };
             }
 
-            if run_git(
-                repo_root,
-                vec![
-                    "update-ref".to_owned(),
-                    target_ref.to_owned(),
-                    planned_new_oid.clone(),
-                    target_oid.to_owned(),
-                ],
-                false,
-            )
-            .await
-            .is_err()
+            if update_ref_cas(repo_root, target_ref, &planned_new_oid, target_oid)
+                .await
+                .is_err()
             {
                 Self::cleanup_integ_worktree(repo_root, &integ_path).await;
+                let reason = if resolve_oid(repo_root, target_ref)
+                    .await
+                    .is_ok_and(|oid| oid != target_oid)
+                {
+                    "target_ref_drifted"
+                } else {
+                    "update_ref_failed"
+                };
                 let mut store = self.store.lock().expect("store lock");
                 let _ = store.complete_finalization(
                     &fin_id,
@@ -997,13 +1203,13 @@ impl FinalizeHandler for GitFinalizeHandler {
                     FinalizeState::Pending,
                     task.cleanup_state,
                     None,
-                    "update_ref_failed",
+                    reason,
                 );
                 return FinalizeOutcome {
                     success: false,
                     new_oid: None,
                     cleanup_state: task.cleanup_state,
-                    reason_code: "update_ref_failed".to_owned(),
+                    reason_code: reason.to_owned(),
                 };
             }
 
@@ -1012,23 +1218,7 @@ impl FinalizeHandler for GitFinalizeHandler {
             let cleanup_state = match cleanup {
                 CleanupAction::Retain => CleanupState::Retained,
                 CleanupAction::Remove => {
-                    let leased = self
-                        .store
-                        .lock()
-                        .ok()
-                        .and_then(|s| s.has_active_read_leases(&task.id).ok())
-                        .unwrap_or(true);
-                    if leased {
-                        CleanupState::CleanupPending
-                    } else {
-                        remove_task_worktree(
-                            repo_root,
-                            worktree_root,
-                            &task_worktree_path,
-                            &task.id,
-                        )
-                        .await
-                    }
+                    cleanup_task_worktree_guarded(&self.store, &self.config, &task.id).await
                 }
             };
 
@@ -1054,6 +1244,34 @@ impl FinalizeHandler for GitFinalizeHandler {
             }
         })
     }
+}
+
+impl FinalizeHandler for GitFinalizeHandler {
+    fn finalize<'a>(
+        &'a self,
+        task: &'a TaskRecord,
+        action: FinalizeAction,
+        cleanup: CleanupAction,
+        target_ref: &'a str,
+        target_oid: &'a str,
+    ) -> BoxFuture<'a, FinalizeOutcome> {
+        self.finalize_task_attempt(task, action, cleanup, target_ref, target_oid, false)
+    }
+
+    fn auto_merge<'a>(
+        &'a self,
+        task: &'a TaskRecord,
+        target_oid: &'a str,
+    ) -> BoxFuture<'a, FinalizeOutcome> {
+        self.finalize_task_attempt(
+            task,
+            FinalizeAction::Merge,
+            CleanupAction::Remove,
+            INTEGRATION_REF,
+            target_oid,
+            true,
+        )
+    }
 
     #[allow(clippy::too_many_lines)]
     fn finalize_graph<'a>(
@@ -1064,7 +1282,12 @@ impl FinalizeHandler for GitFinalizeHandler {
         cleanup: CleanupAction,
     ) -> BoxFuture<'a, FinalizeOutcome> {
         Box::pin(async move {
-            let Some(repo_cfg) = self.config.repos.get(&graph.repo_id) else {
+            let repo_cfg = self
+                .store
+                .lock()
+                .expect("store lock")
+                .resolve_repo_config(&graph.repo_id);
+            let Ok(repo_cfg) = repo_cfg else {
                 return FinalizeOutcome {
                     success: false,
                     new_oid: None,
@@ -1108,22 +1331,10 @@ impl FinalizeHandler for GitFinalizeHandler {
                     CleanupAction::Remove => CleanupState::Removed,
                 };
                 for t in &graph_tasks {
-                    let wt_path = self.resolve_task_worktree_path(&t.id);
                     let t_clean = match cleanup {
                         CleanupAction::Retain => CleanupState::Retained,
                         CleanupAction::Remove => {
-                            let leased = self
-                                .store
-                                .lock()
-                                .ok()
-                                .and_then(|s| s.has_active_read_leases(&t.id).ok())
-                                .unwrap_or(true);
-                            if leased {
-                                CleanupState::CleanupPending
-                            } else {
-                                remove_task_worktree(repo_root, worktree_root, &wt_path, &t.id)
-                                    .await
-                            }
+                            cleanup_task_worktree_guarded(&self.store, &self.config, &t.id).await
                         }
                     };
                     if t_clean == CleanupState::CleanupPending {
@@ -1155,6 +1366,17 @@ impl FinalizeHandler for GitFinalizeHandler {
                 };
             }
 
+            if ensure_direct_ref(repo_root, &binding.target_ref)
+                .await
+                .is_err()
+            {
+                return FinalizeOutcome {
+                    success: false,
+                    new_oid: None,
+                    cleanup_state: CleanupState::None,
+                    reason_code: "target_ref_not_authorized".to_owned(),
+                };
+            }
             if ensure_ref_not_checked_out(repo_root, &binding.target_ref)
                 .await
                 .is_err()
@@ -1196,6 +1418,7 @@ impl FinalizeHandler for GitFinalizeHandler {
                     FinalizeAction::Merge,
                     &binding.target_ref,
                     &binding.old_target_oid,
+                    cleanup == CleanupAction::Remove,
                 ) {
                     Ok(id) => id,
                     Err(_) => {
@@ -1443,15 +1666,11 @@ impl FinalizeHandler for GitFinalizeHandler {
                 };
             }
 
-            if run_git(
+            if update_ref_cas(
                 repo_root,
-                vec![
-                    "update-ref".to_owned(),
-                    binding.target_ref.clone(),
-                    planned_new_oid.clone(),
-                    binding.old_target_oid.clone(),
-                ],
-                false,
+                &binding.target_ref,
+                &planned_new_oid,
+                &binding.old_target_oid,
             )
             .await
             .is_err()
@@ -1482,21 +1701,10 @@ impl FinalizeHandler for GitFinalizeHandler {
                 CleanupAction::Remove => CleanupState::Removed,
             };
             for t in &graph_tasks {
-                let wt_path = self.resolve_task_worktree_path(&t.id);
                 let t_clean = match cleanup {
                     CleanupAction::Retain => CleanupState::Retained,
                     CleanupAction::Remove => {
-                        let leased = self
-                            .store
-                            .lock()
-                            .ok()
-                            .and_then(|s| s.has_active_read_leases(&t.id).ok())
-                            .unwrap_or(true);
-                        if leased {
-                            CleanupState::CleanupPending
-                        } else {
-                            remove_task_worktree(repo_root, worktree_root, &wt_path, &t.id).await
-                        }
+                        cleanup_task_worktree_guarded(&self.store, &self.config, &t.id).await
                     }
                 };
                 if t_clean == CleanupState::CleanupPending {
@@ -1538,6 +1746,9 @@ pub async fn reconcile_finalizations(
     let stale_integ = store.list_runtime_kv_prefix("integ_worktree:")?;
     for (key, integ_path_str) in stale_integ {
         let integ_path = PathBuf::from(&integ_path_str);
+        if !is_strictly_within_root(&config.runtime.worktree_root, &integ_path) {
+            continue;
+        }
         if let Some(id) = key.strip_prefix("integ_worktree:") {
             let repo_id_opt = store
                 .get_task_record(id)
@@ -1545,17 +1756,14 @@ pub async fn reconcile_finalizations(
                 .or_else(|_| store.get_graph_record(id).map(|g| g.repo_id))
                 .ok();
             if let Some(repo_id) = repo_id_opt {
-                if let Some(repo_cfg) = config.repos.get(&repo_id) {
+                if let Ok(repo_cfg) = store.resolve_repo_config(&repo_id) {
                     GitFinalizeHandler::cleanup_integ_worktree(&repo_cfg.root, &integ_path).await;
                 }
             }
         }
-        if integ_path.exists()
-            && is_strictly_within_root(&config.runtime.worktree_root, &integ_path)
-        {
-            let _ = fs::remove_dir_all(&integ_path);
+        if matches!(integ_path.try_exists(), Ok(false)) {
+            store.set_runtime_kv(&key, None)?;
         }
-        store.set_runtime_kv(&key, None)?;
     }
 
     let merging = store.list_merging_finalizations()?;
@@ -1563,32 +1771,38 @@ pub async fn reconcile_finalizations(
 
     for fin in merging {
         let task = store.get_task_record(&fin.task_id)?;
-        let repo_cfg = config
-            .repos
-            .get(&task.repo_id)
-            .ok_or_else(|| GitError::UnknownRepo(task.repo_id.clone()))?;
+        let repo_cfg = store.resolve_repo_config(&task.repo_id)?;
 
         if let Ok(entries) = fs::read_dir(&config.runtime.worktree_root) {
             let prefix = format!("_integ_{}_", fin.task_id);
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if name.to_string_lossy().starts_with(&prefix) {
+                if name.to_string_lossy().starts_with(&prefix)
+                    && is_strictly_within_root(&config.runtime.worktree_root, &entry.path())
+                {
                     GitFinalizeHandler::cleanup_integ_worktree(&repo_cfg.root, &entry.path()).await;
-                    if entry.path().exists() {
-                        let _ = fs::remove_dir_all(entry.path());
-                    }
                 }
             }
         }
 
         let actual_oid = resolve_oid(&repo_cfg.root, &fin.target_ref).await.ok();
         if let (Some(actual), Some(planned)) = (actual_oid.as_deref(), fin.new_oid.as_deref()) {
-            if actual == planned {
+            if actual == planned
+                || (planned != fin.old_oid
+                    && commit_is_ancestor(&repo_cfg.root, planned, actual)
+                        .await
+                        .unwrap_or(false))
+            {
+                let mut cleanup_state = fin.cleanup_state;
+                if fin.remove_requested {
+                    cleanup_state =
+                        reconcile_task_cleanup(store, config, &task, &repo_cfg.root).await?;
+                }
                 store.complete_finalization(
                     &fin.id,
                     &fin.task_id,
                     FinalizeState::Merged,
-                    fin.cleanup_state,
+                    cleanup_state,
                     Some(planned),
                     "reconciled_merged",
                 )?;
@@ -1623,10 +1837,7 @@ pub async fn reconcile_finalizations(
     let graph_merging = store.list_merging_graph_finalizations()?;
     for fin in graph_merging {
         let graph = store.get_graph_record(&fin.task_id)?;
-        let repo_cfg = config
-            .repos
-            .get(&graph.repo_id)
-            .ok_or_else(|| GitError::UnknownRepo(graph.repo_id.clone()))?;
+        let repo_cfg = store.resolve_repo_config(&graph.repo_id)?;
         let tasks = store.list_graph_tasks(&graph.id)?;
         let result_task_ids: Vec<String> = tasks
             .iter()
@@ -1642,23 +1853,33 @@ pub async fn reconcile_finalizations(
             let prefix = format!("_integ_{}_", graph.id);
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if name.to_string_lossy().starts_with(&prefix) {
+                if name.to_string_lossy().starts_with(&prefix)
+                    && is_strictly_within_root(&config.runtime.worktree_root, &entry.path())
+                {
                     GitFinalizeHandler::cleanup_integ_worktree(&repo_cfg.root, &entry.path()).await;
-                    if entry.path().exists() {
-                        let _ = fs::remove_dir_all(entry.path());
-                    }
                 }
             }
         }
 
         let actual_oid = resolve_oid(&repo_cfg.root, &fin.target_ref).await.ok();
         if let (Some(actual), Some(planned)) = (actual_oid.as_deref(), fin.new_oid.as_deref()) {
-            if actual == planned {
+            if actual == planned
+                || (planned != fin.old_oid
+                    && commit_is_ancestor(&repo_cfg.root, planned, actual)
+                        .await
+                        .unwrap_or(false))
+            {
+                // Record the removal obligation before touching any graph worktree.
+                let cleanup = if fin.remove_requested {
+                    CleanupState::CleanupPending
+                } else {
+                    fin.cleanup_state
+                };
                 store.complete_graph_finalization(
                     &fin.id,
                     &graph.id,
                     FinalizeState::Merged,
-                    fin.cleanup_state,
+                    cleanup,
                     Some(planned),
                     "reconciled_merged",
                     &result_task_ids,
@@ -1693,5 +1914,69 @@ pub async fn reconcile_finalizations(
         report.needs_manual_review += 1;
     }
 
+    store.settle_interrupted_auto_merges()?;
+    reconcile_terminal_cleanups(store, config).await?;
     Ok(report)
 }
+
+async fn reconcile_terminal_cleanups(store: &mut Store, config: &Config) -> Result<(), GitError> {
+    for (kind, id) in store.pending_finalization_cleanups()? {
+        if kind == "task" {
+            let task = store.get_task_record(&id)?;
+            let repo = store.resolve_repo_config(&task.repo_id)?;
+            let state = reconcile_task_cleanup(store, config, &task, &repo.root).await?;
+            store.record_task_cleanup(&id, state)?;
+        } else {
+            let graph = store.get_graph_record(&id)?;
+            let repo = store.resolve_repo_config(&graph.repo_id)?;
+            let mut all_removed = true;
+            for task in store.list_graph_tasks(&id)? {
+                let state = reconcile_task_cleanup(store, config, &task, &repo.root).await?;
+                store.record_task_cleanup(&task.id, state)?;
+                all_removed &= state == CleanupState::Removed;
+            }
+            if all_removed {
+                store.record_graph_cleanup_removed(&id)?;
+            }
+        }
+    }
+    for id in store.unreclaimed_adhoc_worktrees()? {
+        let task = store.get_task_record(&id)?;
+        if store.needs_adhoc_read_cleanup(&task)? {
+            let repo = store.resolve_repo_config(&task.repo_id)?;
+            let state = reconcile_task_cleanup(store, config, &task, &repo.root).await?;
+            store.record_task_cleanup(&id, state)?;
+        }
+    }
+    Ok(())
+}
+
+async fn reconcile_task_cleanup(
+    store: &mut Store,
+    config: &Config,
+    task: &TaskRecord,
+    repo_root: &Path,
+) -> Result<CleanupState, GitError> {
+    if store.has_active_read_leases(&task.id)? {
+        return Ok(CleanupState::CleanupPending);
+    }
+    let Some(worktree) = store.get_task_worktree(&task.id)? else {
+        return Ok(CleanupState::Removed);
+    };
+    if worktree.repo_id != task.repo_id {
+        return Ok(CleanupState::CleanupPending);
+    }
+    let key = format!("task_worktree_cleanup:{}", task.id);
+    let saved = store.get_runtime_kv(&key)?;
+    let state =
+        cleanup_recorded_worktree(config, repo_root, &worktree, saved.as_deref(), |value| {
+            store.set_runtime_kv(&key, Some(value))
+        })
+        .await;
+    store.update_worktree_cleanup(&task.id, state, task.candidate_oid.as_deref())?;
+    if state == CleanupState::Removed {
+        store.set_runtime_kv(&key, None)?;
+    }
+    Ok(state)
+}
+mod phase2;
