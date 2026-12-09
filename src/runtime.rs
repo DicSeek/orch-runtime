@@ -190,7 +190,7 @@ fn require_current_file(path: &Path, owner: &ConfigurationOwner) -> Result<(), R
     Ok(())
 }
 
-pub(crate) async fn run_scheduler(path: &Path) -> Result<(), RuntimeError> {
+pub(crate) async fn run_scheduler(path: &Path, resident: bool) -> Result<(), RuntimeError> {
     let (config, owner) = ConfigurationOwner::load(path)?;
     let _owner = match SingleInstanceGuard::acquire(&config.runtime.db_path) {
         Ok(guard) => guard,
@@ -236,9 +236,7 @@ pub(crate) async fn run_scheduler(path: &Path) -> Result<(), RuntimeError> {
     let shutdown = CancellationToken::new();
     let (scheduler_result, mcp_result) = tokio::join!(
         async {
-            let result = scheduler
-                .run_online(shutdown.clone(), Some(IDLE_TIMEOUT))
-                .await;
+            let result = run_scheduler_loop(&scheduler, &shutdown, resident).await;
             shutdown.cancel();
             result
         },
@@ -253,6 +251,36 @@ pub(crate) async fn run_scheduler(path: &Path) -> Result<(), RuntimeError> {
     scheduler_result?;
     mcp_result?;
     Ok(())
+}
+
+async fn run_scheduler_loop(
+    scheduler: &Scheduler,
+    shutdown: &CancellationToken,
+    resident: bool,
+) -> Result<(), RuntimeError> {
+    if !resident {
+        return scheduler
+            .run_online(shutdown.clone(), Some(IDLE_TIMEOUT))
+            .await
+            .map_err(RuntimeError::from);
+    }
+
+    let run = scheduler.run_online(shutdown.clone(), None);
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => result.map_err(RuntimeError::from),
+        signal = tokio::signal::ctrl_c() => match signal {
+            Ok(()) => {
+                shutdown.cancel();
+                run.await.map_err(RuntimeError::from)
+            }
+            Err(err) => {
+                shutdown.cancel();
+                let _ = run.await;
+                Err(RuntimeError::from(err))
+            }
+        }
+    }
 }
 
 async fn process_mcp_requests(

@@ -148,13 +148,14 @@ orch run --config orch.toml --brief-file brief.json --request-id <UUID> [--auto-
 orch run --config orch.toml --graph-file graph.json --request-id <UUID> [--auto-merge-low-risk]
 orch wait <t_id|g_id> --config orch.toml [--timeout <seconds>] [--collect]
 orch status <t_id|g_id> --config orch.toml [--json]
+orch scheduler --config orch.toml [--resident]
 ```
 
 - `run` 提交 JSON 简报或 DAG 后立即刷新第一行 JSONL，内容只有 `task_id`（或 `graph_id`）和 `"status":"queued"`。结束时再写一行收据，诊断输出到 stderr。对同一数据库，CLI `run` 与 MCP `dispatch` 共用任务幂等键，CLI `run` 与 MCP `dispatch_graph` 共用 DAG 幂等键。UUID 统一为标准格式。CLI 文件或 MCP 简报内的 `request_id` 必须与外部 ID 一致。提交内容的指纹忽略这一顶层 ID，其他字段改变会返回 `idempotency_conflict`。旧版 `run`、`dispatch` 和 `dispatch_graph` 记录在原指纹可验证且结果唯一时返回原 ID。历史记录不一致或存在多个结果时返回 `idempotency_conflict`。
 - `run`、`wait --collect` 和 `serve` 使用同一数据库的后台调度器与工作通道环境。数据库首次启动时绑定配置文件的规范路径和解析默认值、相对路径后的有效配置指纹。使用其他配置文件，或客户端与在线调度器的指纹不一致时，会在入队前返回 `configuration_mismatch`（CLI 退出码 `22`）。首次接管已有 Phase 1 数据库时先停掉旧进程，并使用与已登记仓库的 ID、根目录、目标引用和完整策略一致的配置启动。数据库已有登记记录时，首次接管要求登记集合完全匹配。
 - 更新配置时，在原绑定路径编辑配置，等待现有调度器空闲退出，再用新配置重启客户端。下一任调度器在持有同一数据库的调度锁时，一次性写入新指纹和仓库登记。删除 `[repos.<repo_id>]` 后，新任务和 DAG 使用该 ID 提交会返回 `unknown_repo`。历史任务仍可收集、拍板和清理，按路径提交只会匹配当前登记。配置更新前未处理的旧指纹 MCP 控制请求会报 `configuration_mismatch`，可使用原业务 `request_id` 重试。
 - `serve` 通过 SQLite 控制请求队列调用调度器。断开 stdio 或终止 `run` 进程后，后台调度器仍可继续工作。调度器在队列和进行中的工作清空后空闲约 5 秒退出。后台诊断写入数据库同目录的 `*.scheduler.log`。
-- Windows 宿主 Job 若禁止进程脱离，且同一数据库尚无在线调度器，`run` 和 `serve` 会在入队前返回 `unsupported_host_job`（退出码 `22`）。请在该 Job 外用同一份配置启动 `orch serve --config orch.toml --stdio`。受限宿主可以使用已经在线的调度器。调度器空闲退出后，下一次冷启动仍需在允许脱离的环境中执行。
+- Windows 宿主 Job 若禁止进程脱离，且同一数据库尚无在线调度器，`run` 和 `serve` 会在入队前返回 `unsupported_host_job`（退出码 `22`）。请在该 Job 外用同一份配置启动 `orch scheduler --config orch.toml --resident`。`--resident` 会一直运行到 Ctrl+C；省略它时调度器在队列空闲五秒后退出。受限宿主可以使用已经在线的调度器。调度器退出后，下一次冷启动仍需在允许脱离的环境中执行。
 - `wait --collect` 和 MCP `task_collect` 生成相同的紧凑 JSON。CLI 收据连同换行最多 3000 UTF-8 字节。`--collect` 将 `decision_token` 写入 SQLite。正在执行、等待自动合并结算或处于 `merging` 的任务或 DAG 返回 `not_ready`，`wait --collect` 会在需要时启动或复用调度器完成恢复后再返回收据。恢复继续处理未过期的排队任务，已被中断的执行进入 `infra_exhausted`（`runtime_interrupted`）。已结算的收据可直接读取。普通 `wait` 和 `status` 始终只读。`wait --timeout` 到期后可再次等待同一个 ID。
 - DAG 合并先持久化 `cleanup=remove` 意图，再以 CAS 更新目标引用。恢复时若 CAS 已生效，收据返回原 `commit_sha`。工作树移除受租约和路径检查约束，暂时无法移除时返回 `cleanup_pending`，可在之后的调度器启动或再次请求清理时重试。清理保留产物。
 

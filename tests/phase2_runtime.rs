@@ -46,10 +46,17 @@ struct Fixture {
     config: PathBuf,
     db: PathBuf,
     owner: RefCell<Option<TestScheduler>>,
+    resident_owner: RefCell<Option<Child>>,
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        if let Some(mut child) = self.resident_owner.get_mut().take() {
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
         self.owner.get_mut().take();
         if thread::panicking() {
             if let Ok(entries) = fs::read_dir(self.dir.path().join("artifacts")) {
@@ -161,6 +168,7 @@ credential_env = "ORCH_PHASE2_UNUSED_CREDENTIAL"
             config,
             db,
             owner: RefCell::new(None),
+            resident_owner: RefCell::new(None),
         }
     }
 
@@ -196,11 +204,52 @@ credential_env = "ORCH_PHASE2_UNUSED_CREDENTIAL"
     }
 
     fn ensure_test_scheduler(&self, environment: &Command) {
+        if self
+            .resident_owner
+            .borrow_mut()
+            .as_mut()
+            .is_some_and(|child| child.try_wait().unwrap().is_none())
+        {
+            return;
+        }
         if !detachment_available() && self.owner.borrow().is_none() {
             // Exercise the client against a deliberately contained test owner
             // when this test process is already in a non-breakaway job.
             self.start_test_scheduler(environment);
         }
+    }
+
+    fn start_resident_scheduler(&self, environment: &Command) {
+        assert!(self.resident_owner.borrow().is_none());
+        assert!(self.owner.borrow().is_none());
+        let mut command = self.command("scheduler");
+        command
+            .arg("--resident")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for (name, value) in environment.get_envs() {
+            if let Some(value) = value {
+                command.env(name, value);
+            } else {
+                command.env_remove(name);
+            }
+        }
+        let child = command.spawn().unwrap();
+        *self.resident_owner.borrow_mut() = Some(child);
+        let store = wait_for_store_ready(&self.db);
+        wait_until(|| {
+            let mut owner = self.resident_owner.borrow_mut();
+            let child = owner.as_mut().expect("resident owner was just started");
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "resident scheduler exited"
+            );
+            store
+                .get_heartbeat()
+                .unwrap()
+                .is_some_and(|heartbeat| heartbeat.status == "running")
+        });
     }
 
     fn output(&self, command: &mut Command) -> Output {
@@ -300,6 +349,179 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
         );
         thread::sleep(Duration::from_millis(30));
     }
+}
+
+fn wait_for_store_ready(db: &Path) -> Store {
+    let mut ready_store = None;
+    wait_until(|| {
+        if !db.exists() {
+            return false;
+        }
+        match Store::open_readonly(db) {
+            Ok(store) => match store.get_heartbeat().map(|_| ()) {
+                Ok(()) => {
+                    ready_store = Some(store);
+                    true
+                }
+                Err(_) => false,
+            },
+            Err(_) => false,
+        }
+    });
+    ready_store.expect("store became ready")
+}
+
+fn with_child_console<T>(child: &Child, action: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::System::Console::{AttachConsole, FreeConsole, ATTACH_PARENT_PROCESS};
+
+    unsafe {
+        let restore_parent = FreeConsole() != 0;
+        let attach_started = Instant::now();
+        let attached = loop {
+            if AttachConsole(child.id()) != 0 {
+                break true;
+            }
+            if attach_started.elapsed() >= Duration::from_secs(5) {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        if !attached {
+            if restore_parent {
+                let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+            panic!("failed to attach to child console");
+        }
+
+        let result = action();
+        assert_ne!(FreeConsole(), 0, "failed to detach from child console");
+        if restore_parent {
+            assert_ne!(
+                AttachConsole(ATTACH_PARENT_PROCESS),
+                0,
+                "failed to restore the parent console"
+            );
+        }
+        result
+    }
+}
+
+fn hide_child_console(child: &Child) {
+    use windows_sys::Win32::{
+        System::Console::GetConsoleWindow,
+        UI::WindowsAndMessaging::{ShowWindow, SW_HIDE},
+    };
+
+    with_child_console(child, || unsafe {
+        let console = GetConsoleWindow();
+        if !console.is_null() {
+            let _ = ShowWindow(console, SW_HIDE);
+        }
+    });
+}
+
+#[test]
+fn resident_scheduler_stays_online_until_ctrl_c_and_default_idles_out() {
+    use std::os::windows::process::CommandExt;
+
+    use windows_sys::Win32::System::Console::{
+        GenerateConsoleCtrlEvent, SetConsoleCtrlHandler, CTRL_C_EVENT,
+    };
+
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+    fn wait_for_running(db: &Path, child: &mut Child) {
+        let store = wait_for_store_ready(db);
+        wait_until(|| {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "scheduler exited early"
+            );
+            store
+                .get_heartbeat()
+                .unwrap()
+                .is_some_and(|heartbeat| heartbeat.status == "running")
+        });
+    }
+
+    fn wait_for_exit(child: &mut Child) -> std::process::ExitStatus {
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "scheduler did not exit"
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn send_ctrl_c(child: &Child) {
+        unsafe {
+            assert_ne!(
+                SetConsoleCtrlHandler(None, 1),
+                0,
+                "ignore Ctrl+C in the test process while signaling the isolated scheduler console"
+            );
+            let sent = with_child_console(child, || GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0);
+            let restored_handler = SetConsoleCtrlHandler(None, 0) != 0;
+            assert!(sent, "failed to send Ctrl+C to scheduler console");
+            assert!(
+                restored_handler,
+                "failed to restore the test Ctrl+C handler"
+            );
+        }
+    }
+
+    let fx = Fixture::new(true);
+    let mut default_scheduler = fx.command("scheduler").spawn().unwrap();
+    let started = Instant::now();
+    wait_for_running(&fx.db, &mut default_scheduler);
+    assert!(
+        wait_for_exit(&mut default_scheduler).success(),
+        "default scheduler should exit successfully after its idle timeout"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_secs(4),
+        "default scheduler exited before the five-second idle window"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "default scheduler did not honor its five-second idle timeout"
+    );
+
+    let mut resident = fx
+        .command("scheduler")
+        .arg("--resident")
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .unwrap();
+    hide_child_console(&resident);
+    wait_for_running(&fx.db, &mut resident);
+    thread::sleep(Duration::from_millis(5500));
+    assert!(
+        resident.try_wait().unwrap().is_none(),
+        "resident scheduler idled out"
+    );
+    let store = Store::open_readonly(&fx.db).unwrap();
+    assert_eq!(
+        store.get_heartbeat().unwrap().unwrap().status,
+        "running",
+        "resident scheduler should keep its heartbeat alive"
+    );
+
+    send_ctrl_c(&resident);
+    assert!(
+        wait_for_exit(&mut resident).success(),
+        "resident scheduler should shut down successfully after Ctrl+C"
+    );
+    assert_eq!(
+        store.get_heartbeat().unwrap().unwrap().status,
+        "stopped",
+        "resident scheduler should publish its stopped heartbeat after Ctrl+C"
+    );
 }
 
 fn read_line(stdout: &mut impl BufRead) -> String {
@@ -465,17 +687,24 @@ fn run_gated_auto_merge(drift: bool) {
     let request = Uuid::new_v4();
     let busy_worker = fx.dir.path().join("release-worker");
     let busy_check = fx.dir.path().join("release-check");
-    let mut run = fx.spawn(
-        fx.run("--brief-file", &brief_file, request)
-            .arg("--auto-merge-low-risk")
+    fx.start_resident_scheduler(
+        fx.command("scheduler")
             .env("ORCH_PHASE2_WORKER_GATE", &busy_worker)
-            .env("ORCH_PHASE2_FINALIZE_GATE", &busy_check)
-            .stdout(Stdio::piped()),
+            .env("ORCH_PHASE2_FINALIZE_GATE", &busy_check),
     );
+    let mut run = fx
+        .run("--brief-file", &brief_file, request)
+        .arg("--auto-merge-low-risk")
+        .env("ORCH_PHASE2_WORKER_GATE", &busy_worker)
+        .env("ORCH_PHASE2_FINALIZE_GATE", &busy_check)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut stdout = BufReader::new(run.stdout.take().unwrap());
     let queued: Value = serde_json::from_str(&read_line(&mut stdout)).unwrap();
     let id = queued["task_id"].as_str().unwrap();
     assert_eq!(queued, json!({"task_id": id, "status": "queued"}));
+    wait_until(|| busy_worker.with_extension("started").exists());
     assert!(!busy_worker.exists());
     assert!(run.try_wait().unwrap().is_none());
     run.kill().unwrap();
@@ -614,11 +843,77 @@ fn run_gated_auto_merge(drift: bool) {
         assert_eq!(receipt["diff_stat"]["added"], 1);
     }
     mcp.close();
+    assert!(fx
+        .resident_owner
+        .borrow_mut()
+        .as_mut()
+        .is_some_and(|owner| owner.try_wait().unwrap().is_none()));
+    assert_eq!(
+        Store::open_readonly(&fx.db)
+            .unwrap()
+            .get_heartbeat()
+            .unwrap()
+            .unwrap()
+            .status,
+        "running",
+        "MCP stdio EOF must not stop the resident scheduler"
+    );
 }
 
 #[test]
 fn killed_run_settles_auto_merge_while_mcp_serves_the_same_scheduler() {
     run_gated_auto_merge(false);
+}
+
+#[test]
+fn duplicate_resident_scheduler_does_not_recover_online_work() {
+    let fx = Fixture::new(true);
+    let busy_worker = fx.dir.path().join("duplicate-worker");
+    fx.start_resident_scheduler(
+        fx.command("scheduler")
+            .env("ORCH_PHASE2_WORKER_GATE", &busy_worker),
+    );
+
+    let mut mcp = Mcp::start(&fx);
+    let id = mcp.dispatch(brief(Some("demo"), &["local"]));
+    wait_until(|| busy_worker.with_extension("started").exists());
+    let store = Store::open_readonly(&fx.db).unwrap();
+    assert_eq!(
+        store.get_task_record(&id).unwrap().execution_state,
+        ExecutionState::Running
+    );
+
+    let duplicate = fx.command("scheduler").output().unwrap();
+    assert!(duplicate.status.success(), "{duplicate:?}");
+    assert!(duplicate.stdout.is_empty(), "{duplicate:?}");
+    assert!(duplicate.stderr.is_empty(), "{duplicate:?}");
+    assert!(fx
+        .resident_owner
+        .borrow_mut()
+        .as_mut()
+        .is_some_and(|owner| owner.try_wait().unwrap().is_none()));
+    assert_eq!(
+        store.get_heartbeat().unwrap().unwrap().status,
+        "running",
+        "duplicate startup must not mark the resident owner stopped"
+    );
+    assert_eq!(
+        store.get_task_record(&id).unwrap().execution_state,
+        ExecutionState::Running,
+        "duplicate startup must not recover the primary owner's active task"
+    );
+
+    fs::write(&busy_worker, []).unwrap();
+    assert_eq!(
+        parse_receipt(&fx.collect(&id, "30"), 0)["execution_state"],
+        "ready"
+    );
+    mcp.close();
+    assert!(fx
+        .resident_owner
+        .borrow_mut()
+        .as_mut()
+        .is_some_and(|owner| owner.try_wait().unwrap().is_none()));
 }
 
 #[test]
@@ -727,10 +1022,16 @@ fn restricted_host_job_rejects_cold_enqueue_and_can_use_an_online_owner() {
     assert_eq!(count("tasks"), 0);
     assert_eq!(count("requests"), 0);
     assert_eq!(count("mcp_requests"), 0);
+    fx.start_resident_scheduler(&fx.command("scheduler"));
     let mcp = Mcp::start(&fx);
     run_host(true);
     assert_eq!(count("tasks"), 1);
     mcp.close();
+    assert!(fx
+        .resident_owner
+        .borrow_mut()
+        .as_mut()
+        .is_some_and(|owner| owner.try_wait().unwrap().is_none()));
 }
 
 #[test]

@@ -113,7 +113,7 @@ pub enum PlatformError {
     },
     #[error("another orch scheduler is already running for {db_path}")]
     AlreadyRunning { db_path: String },
-    #[error("Windows host job prevents a detached scheduler; start `orch serve` with the same config outside that job")]
+    #[error("Windows host job prevents a detached scheduler; start `orch scheduler --config <path> --resident` with the same config outside that job")]
     UnsupportedHostJob,
     #[error("invalid command argument or path: {0}")]
     InvalidArgument(String),

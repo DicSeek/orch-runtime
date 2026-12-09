@@ -58,10 +58,13 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    #[command(hide = true)]
+    /// Run the scheduler in the foreground without the MCP stdio server.
     Scheduler {
         #[arg(long)]
         config: PathBuf,
+        /// Keep the scheduler resident until Ctrl+C instead of idling out after five seconds.
+        #[arg(long)]
+        resident: bool,
     },
 }
 
@@ -96,14 +99,14 @@ pub async fn run_cli() -> ExitCode {
             collect,
         } => run_wait(&id, &config, timeout, collect).await,
         Commands::Status { id, config, json } => run_status(id, config, json),
-        Commands::Scheduler { config } => {
+        Commands::Scheduler { config, resident } => {
             let filter = tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
             let _ = tracing_subscriber::fmt()
                 .with_writer(io::stderr)
                 .with_env_filter(filter)
                 .try_init();
-            match runtime::run_scheduler(&config).await {
+            match runtime::run_scheduler(&config, resident).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => stderr_error(err.code(), err),
             }
@@ -545,5 +548,36 @@ fn run_status(id: String, config_path: PathBuf, as_json: bool) -> ExitCode {
             }
             ExitCode::from(CliExitCode::RuntimeUnavailable.code())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::{Cli, Commands};
+
+    #[test]
+    fn scheduler_command_is_public_and_resident_is_opt_in() {
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("scheduler  Run the scheduler in the foreground"));
+
+        let default = Cli::try_parse_from(["orch", "scheduler", "--config", "orch.toml"])
+            .expect("scheduler command without resident flag");
+        assert!(matches!(
+            default.command,
+            Commands::Scheduler {
+                resident: false,
+                ..
+            }
+        ));
+
+        let resident =
+            Cli::try_parse_from(["orch", "scheduler", "--config", "orch.toml", "--resident"])
+                .expect("scheduler command with resident flag");
+        assert!(matches!(
+            resident.command,
+            Commands::Scheduler { resident: true, .. }
+        ));
     }
 }
