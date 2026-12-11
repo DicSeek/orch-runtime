@@ -1,12 +1,24 @@
 [package]
 name = "orch-runtime"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
 description = "Deterministic local multi-agent orchestration runtime in Rust with SQLite, git worktrees, Win32 Job Objects, and MCP stdio support"
-license = "GPL-3.0-only"
-repository = "https://github.com/DicSeek/orch-runtime"
 readme = "README.md"
 keywords = ["mcp", "orchestrator", "codex", "agent", "sqlite"]
+categories = ["command-line-utilities", "development-tools"]
+
+[workspace]
+members = ["."]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+rust-version = "1.89"
+repository = "https://github.com/DicSeek/orch-runtime"
 
 [[bin]]
 name = "orch"
