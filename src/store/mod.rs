@@ -48,6 +48,10 @@ pub(crate) use phase2::GRAPH_AUTO_MERGE_BLOCK;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("invalid query: {0}")]
+    InvalidQuery(String),
+    #[error("database schema version {0} is newer than supported version 8")]
+    FutureSchema(i64),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("json error: {0}")]
@@ -421,6 +425,9 @@ pub struct LedgerReport {
     pub latency_ms: LatencyStatsMs,
     pub second_review_stats: SecondReviewStats,
     pub usage_coverage: UsageCoverageStats,
+    pub entries: Vec<serde_json::Value>,
+    pub next_cursor: Option<String>,
+    pub snapshot_seq: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -522,6 +529,7 @@ impl Store {
             fs::create_dir_all(parent)?;
         }
         let mut conn = Connection::open(path)?;
+        check_schema_version(&conn)?;
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = WAL;
@@ -539,6 +547,7 @@ impl Store {
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path.as_ref(), flags)?;
+        check_schema_version(&conn)?;
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;
@@ -1304,12 +1313,105 @@ impl Store {
         from_utc: DateTime<Utc>,
         to_utc: DateTime<Utc>,
     ) -> Result<LedgerReport, StoreError> {
-        let mut stmt = self.conn.prepare(
+        self.ledger_report_filtered(from_utc, to_utc, None, None, None, 100)
+    }
+
+    pub fn ledger_report_filtered(
+        &self,
+        from_utc: DateTime<Utc>,
+        to_utc: DateTime<Utc>,
+        repo_id: Option<&str>,
+        channel: Option<&str>,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<LedgerReport, StoreError> {
+        if from_utc > to_utc || !(1..=1000).contains(&limit) {
+            return Err(StoreError::InvalidQuery(
+                "invalid time range or limit (1..=1000)".into(),
+            ));
+        }
+        let filter = hex::encode(Sha256::digest(serde_json::to_vec(&(
+            from_utc, to_utc, repo_id, channel,
+        ))?));
+        let (snapshot_seq, after_time, after_seq): (u64, String, u64) = if let Some(cursor) = cursor
+        {
+            if cursor.len() > 4096 {
+                return Err(StoreError::InvalidQuery("ledger cursor too long".into()));
+            }
+            let decoded = hex::decode(cursor)
+                .map_err(|_| StoreError::InvalidQuery("invalid ledger cursor".into()))?;
+            let (binding, high, time, seq): (String, u64, String, u64) =
+                serde_json::from_slice(&decoded)
+                    .map_err(|_| StoreError::InvalidQuery("invalid ledger cursor".into()))?;
+            if binding != filter || seq > high || high > i64::MAX as u64 {
+                return Err(StoreError::InvalidQuery(
+                    "cursor does not match query".into(),
+                ));
+            }
+            (high, time, seq)
+        } else {
+            (
+                self.conn.query_row(
+                    "SELECT COALESCE(MAX(seq), 0) FROM ledger_entries",
+                    [],
+                    |r| r.get(0),
+                )?,
+                String::new(),
+                0,
+            )
+        };
+        let from = format_utc(
+            from_utc
+                .checked_add_signed(TimeDelta::seconds(i64::from(
+                    from_utc.timestamp_subsec_nanos() > 0,
+                )))
+                .ok_or_else(|| StoreError::InvalidQuery("time range overflow".into()))?,
+        );
+        let to = format_utc(to_utc);
+        let filters = format!(
+            "{}{}",
+            if repo_id.is_some() {
+                " AND repo_id = ?3"
+            } else {
+                ""
+            },
+            if channel.is_some() {
+                " AND channel = ?4"
+            } else {
+                ""
+            }
+        );
+        let mut page_stmt = self.conn.prepare(&format!(
+            "SELECT seq, occurred_at, object_type, object_id, repo_id, channel, stage, outcome, failure_class, duration_ms, input_tokens, output_tokens, cost_usd
+             FROM ledger_entries WHERE occurred_at >= ?1 AND occurred_at <= ?2
+             {filters} AND seq <= ?5
+             AND (occurred_at > ?6 OR (occurred_at = ?6 AND seq > ?7))
+             ORDER BY occurred_at, seq LIMIT ?8"))?;
+        let mut entries = page_stmt.query_map(params![from, to, repo_id, channel, snapshot_seq, after_time, after_seq, limit + 1], |r| {
+            Ok(serde_json::json!({"seq": r.get::<_, u64>(0)?, "occurred_at": r.get::<_, String>(1)?,
+                "object_type": r.get::<_, String>(2)?, "object_id": r.get::<_, String>(3)?, "repo_id": r.get::<_, String>(4)?,
+                "channel": r.get::<_, String>(5)?, "stage": r.get::<_, String>(6)?, "outcome": r.get::<_, String>(7)?,
+                "failure_class": r.get::<_, Option<String>>(8)?, "duration_ms": r.get::<_, u64>(9)?,
+                "input_tokens": r.get::<_, Option<u64>>(10)?, "output_tokens": r.get::<_, Option<u64>>(11)?, "cost_usd": r.get::<_, Option<f64>>(12)?}))
+        })?.collect::<Result<Vec<_>, _>>()?;
+        let next_cursor = if entries.len() > limit {
+            entries.truncate(limit);
+            let last = entries.last().expect("nonempty page");
+            Some(hex::encode(serde_json::to_vec(&(
+                filter,
+                snapshot_seq,
+                last["occurred_at"].as_str().unwrap(),
+                last["seq"].as_u64().unwrap(),
+            ))?))
+        } else {
+            None
+        };
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT occurred_at, channel, outcome, failure_class, duration_ms,
                     input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, cost_usd
-             FROM ledger_entries",
-        )?;
-        let rows = stmt.query_map([], |r| {
+             FROM ledger_entries WHERE occurred_at >= ?1 AND occurred_at <= ?2 {filters} AND seq <= ?5",
+        ))?;
+        let rows = stmt.query_map(params![from, to, repo_id, channel, snapshot_seq], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1450,16 +1552,19 @@ impl Store {
         let mut quality_repairs = QualityRepairStats::default();
         {
             let mut task_stmt = self.conn.prepare(
-                "SELECT execution_state, quality_repairs, reason_code, updated_at FROM tasks",
+                "SELECT execution_state, quality_repairs, reason_code, updated_at FROM tasks
+                 WHERE updated_at >= ?1 AND updated_at <= ?2 AND (?3 IS NULL OR repo_id = ?3)
+                 AND (?4 IS NULL OR EXISTS (SELECT 1 FROM ledger_entries l WHERE l.object_id = tasks.id AND l.channel = ?4 AND l.seq <= ?5))",
             )?;
-            let task_rows = task_stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, u32>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?;
+            let task_rows =
+                task_stmt.query_map(params![from, to, repo_id, channel, snapshot_seq], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, u32>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?;
             for row in task_rows {
                 let (exec_str, repairs, reason_code, updated_str) = row?;
                 let updated_at = parse_utc(&updated_str, "tasks.updated_at")?;
@@ -1488,9 +1593,11 @@ impl Store {
             let mut att_stmt = self.conn.prepare(
                 "SELECT a.task_id, a.attempt_no, a.worker, a.stage, a.started_at, a.ended_at, t.created_at
                  FROM attempts a
-                 JOIN tasks t ON t.id = a.task_id",
+                 JOIN tasks t ON t.id = a.task_id
+                 WHERE a.started_at >= ?1 AND a.started_at <= ?2 AND (?3 IS NULL OR t.repo_id = ?3)
+                 AND (?4 IS NULL OR a.worker = ?4)",
             )?;
-            let att_rows = att_stmt.query_map([], |r| {
+            let att_rows = att_stmt.query_map(params![from, to, repo_id, channel], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, u32>(1)?,
@@ -1560,8 +1667,10 @@ impl Store {
         {
             let mut rev_stmt = self
                 .conn
-                .prepare("SELECT task_id, verdict, created_at FROM review_runs")?;
-            let rev_rows = rev_stmt.query_map([], |r| {
+                .prepare("SELECT r.task_id, r.verdict, r.created_at FROM review_runs r JOIN tasks t ON t.id = r.task_id
+                WHERE r.created_at >= ?1 AND r.created_at <= ?2 AND (?3 IS NULL OR t.repo_id = ?3)
+                AND (?4 IS NULL OR r.reviewer = ?4)")?;
+            let rev_rows = rev_stmt.query_map(params![from, to, repo_id, channel], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -1612,7 +1721,94 @@ impl Store {
             latency_ms,
             second_review_stats,
             usage_coverage,
+            entries,
+            next_cursor,
+            snapshot_seq,
         })
+    }
+
+    pub fn observe<T, E: std::fmt::Display>(&mut self, result: Result<T, E>, operation: &str) {
+        if let Err(err) = result {
+            let detail = crate::executors::sanitize_diagnostic(&err.to_string(), 2000);
+            tracing::error!(operation, error = %detail, "runtime operation failed; retry may be required");
+            let key = format!("failure:{operation}");
+            let previous = self
+                .get_runtime_kv(&key)
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            let count = previous
+                .as_ref()
+                .and_then(|v| v["count"].as_u64())
+                .unwrap_or(0)
+                + 1;
+            let value = serde_json::json!({"operation":operation,"reason":detail,"count":count,"last_failed_at":format_utc(Utc::now()),"retry_required":true});
+            if let Err(err) = self.set_runtime_kv(&key, Some(&value.to_string())) {
+                tracing::error!(error = %err, operation, "failed to persist runtime failure");
+            }
+        } else {
+            let key = format!("failure:{operation}");
+            if let Err(err) = self.set_runtime_kv(&key, None) {
+                tracing::error!(error = %err, operation, "failed to clear recovered runtime failure");
+            }
+        }
+    }
+
+    pub fn record_finalize_diagnostic(&mut self, id: &str, reason: &str) -> Result<(), StoreError> {
+        self.ensure_writable()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE tasks SET reason_code = ?2 WHERE id = ?1",
+            params![id, reason],
+        )?;
+        tx.execute(
+            "UPDATE graphs SET reason_code = ?2 WHERE id = ?1",
+            params![id, reason],
+        )?;
+        tx.execute(
+            "UPDATE finalizations SET reason_code = ?2 WHERE object_id = ?1 AND phase = 'merging'",
+            params![id, reason],
+        )?;
+        tx.execute("INSERT INTO events(object_type,object_id,event_type,payload_json,occurred_at)
+            VALUES(CASE WHEN EXISTS(SELECT 1 FROM graphs WHERE id=?1) THEN 'graph' ELSE 'task' END,?1,'finalize_diagnostic',?2,?3)",
+            params![id,serde_json::json!({"reason_code":reason}).to_string(),format_utc(Utc::now())])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn status_events(
+        &self,
+        id: &str,
+        cursor: u64,
+    ) -> Result<(Vec<serde_json::Value>, u64, bool), StoreError> {
+        let high: u64 =
+            self.conn
+                .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+        if cursor > high {
+            return Err(StoreError::InvalidQuery(
+                "cursor is ahead of event log".into(),
+            ));
+        }
+        let mut stmt = self.conn.prepare("SELECT seq, object_id, event_type, payload_json, occurred_at FROM events
+            WHERE seq > ?1 AND seq <= ?2 AND (object_id = ?3 OR object_id IN (SELECT id FROM tasks WHERE graph_id = ?3))
+            ORDER BY seq LIMIT 101")?;
+        let mut events = stmt.query_map(params![cursor, high, id], |r| {
+            Ok(serde_json::json!({"seq": r.get::<_, u64>(0)?, "object_id": r.get::<_, String>(1)?,
+                "event_type": r.get::<_, String>(2)?, "payload": r.get::<_, String>(3)?, "occurred_at": r.get::<_, String>(4)?}))
+        })?.collect::<Result<Vec<_>, _>>()?;
+        for event in &mut events {
+            event["payload"] = serde_json::from_str(event["payload"].as_str().unwrap())?;
+        }
+        let has_more = events.len() > 100;
+        events.truncate(100);
+        let next = if has_more {
+            events.last().unwrap()["seq"].as_u64().unwrap()
+        } else {
+            high
+        };
+        Ok((events, next, has_more))
     }
 
     pub fn get_task_record(&self, task_id: &str) -> Result<TaskRecord, StoreError> {
@@ -4958,6 +5154,21 @@ pub fn verify_decision_token(token: &str, binding: &DecisionBinding) -> bool {
     diff == 0
 }
 
+fn check_schema_version(conn: &Connection) -> Result<(), StoreError> {
+    let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')", [], |r| r.get(0))?;
+    if exists {
+        let version: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )?;
+        if version > 8 {
+            return Err(StoreError::FutureSchema(version));
+        }
+    }
+    Ok(())
+}
+
 fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -4997,6 +5208,11 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
             (5, "0005_validation_events", MIGRATION_0005),
             (6, "0006_phase2", MIGRATION_0006),
             (7, "0007_configuration_owner", MIGRATION_0007),
+            (
+                8,
+                "0008_review_queries",
+                include_str!("../../migrations/0008_review_queries.sql"),
+            ),
         ] {
             let applied: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?1)",

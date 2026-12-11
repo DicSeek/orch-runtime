@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::{
     config::Config,
     domain::{AutoMerge, CliExitCode, GraphSpec, TaskBrief},
-    mcp::{jsonrpc_error, serve_stdio_with},
+    mcp::{jsonrpc_error, serve_io_with},
     receipt::{self, CollectError, CollectedReceipt},
     runtime::{self, RuntimeClient, RuntimeError},
     store::{Store, StoreError},
@@ -66,6 +66,12 @@ pub enum Commands {
         #[arg(long)]
         resident: bool,
     },
+    /// Reconcile interrupted finalizations and verified cleanup records while stopped.
+    #[command(name = "maint", visible_alias = "maintenance")]
+    Maintenance {
+        #[arg(long)]
+        config: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -111,6 +117,29 @@ pub async fn run_cli() -> ExitCode {
                 Err(err) => stderr_error(err.code(), err),
             }
         }
+        Commands::Maintenance { config } => match runtime::run_maintenance(&config).await {
+            Ok((recovery, reconciliation)) => {
+                println!(
+                    "{}",
+                    json!({
+                        "status": "ok",
+                        "recovery": {
+                            "timed_out_tasks": recovery.timed_out_tasks,
+                            "interrupted_tasks": recovery.interrupted_tasks,
+                            "interrupted_attempts": recovery.interrupted_attempts,
+                            "retained_queued_tasks": recovery.retained_queued_tasks
+                        },
+                        "reconciliation": {
+                            "reconciled_merged": reconciliation.reconciled_merged,
+                            "reconciled_reverted": reconciliation.reconciled_reverted,
+                            "needs_manual_review": reconciliation.needs_manual_review
+                        }
+                    })
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => stderr_error(err.code(), err),
+        },
     }
 }
 
@@ -122,23 +151,38 @@ async fn run_serve(config: &Path) -> ExitCode {
     if let Err(err) = client.ensure_online().await {
         return stderr_error(err.code(), err);
     }
-    let serve = serve_stdio_with(|req| {
-        let client = &client;
-        async move {
-            match client.call_mcp(&req).await {
-                Ok(resp) => resp,
-                Err(err) => {
-                    eprintln!("{err}");
-                    req.get("id")
-                        .map(|id| jsonrpc_error(id.clone(), -32603, err.code()))
+    let client = std::sync::Arc::new(client);
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let serve_shutdown = shutdown.clone();
+    let serve = serve_io_with(
+        move |req| {
+            let client = std::sync::Arc::clone(&client);
+            async move {
+                match client.call_mcp(&req).await {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        eprintln!("{err}");
+                        req.get("id")
+                            .map(|id| jsonrpc_error(id.clone(), -32603, err.code()))
+                    }
                 }
             }
+        },
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        serve_shutdown,
+    );
+    tokio::pin!(serve);
+    let result = tokio::select! {
+        res = &mut serve => res,
+        signal = tokio::signal::ctrl_c() => {
+            match signal {
+                Ok(()) => { shutdown.cancel(); (&mut serve).await }
+                Err(err) => Err(std::io::Error::other(err)),
+            }
         }
-    });
-    match tokio::select! {
-        res = serve => res,
-        _ = tokio::signal::ctrl_c() => Ok(()),
-    } {
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => stderr_error("runtime_unavailable", err),
     }

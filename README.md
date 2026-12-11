@@ -253,12 +253,14 @@ orch-runtime/
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo test --all-targets --locked -- --include-ignored
+cargo build --release --locked
 ```
 
 ## 已知限制（Known Limitations）
 
 - **平台与成熟度**：v0.1.0 为实验性早期预览版，目前仅支持 Windows 10/11；进程树管理依赖 Win32 Job Object，尚不支持 Linux/macOS。
-- **受信本地环境**：仓库验收命令继承宿主环境变量，并以当前用户权限运行。worktree 与 Job Object 提供工作区隔离和进程生命周期管理，不构成运行不受信代码的安全沙箱。
-- **大 diff 截断**：子进程 stdout/stderr 默认各最多保留 1 MiB，当前 Git 调用未将截断标志作为失败处理；大 diff 及相关审阅证据可能不完整，需拆分任务并人工复核。
+- **受信本地环境**：仓库验收命令默认继承宿主环境变量，可通过 `acceptance_env_allowlist` 配置白名单；执行仍以当前用户权限运行。worktree 与 Job Object 提供工作区隔离和进程生命周期管理，不构成运行不受信代码的安全沙箱。
+- **大 diff 截断**：子进程 stdout/stderr 默认各最多保留 1 MiB。Git、验收和 worker 在检测到截断时会显式失败并记录完整性证据；需拆分任务或提高受控输出策略。
 - **可选通道的边界**：只读任务和异构二审需要 Hydrogen。二审通道不可用时，待审写任务进入 `needs_brain`。
-- **v0.2 计划加固**：验收子进程环境变量白名单、输出截断显式报错与大 diff 完整性校验、审阅证据完整性检查；这些能力尚未在 v0.1.0 实现。
+- **维护恢复**：停止实例后可运行 `orch maint --config <orch.toml>`，在同一配置所有权和数据库互斥锁下执行启动恢复、finalization 对账及受保护清理重试。

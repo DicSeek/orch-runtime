@@ -792,6 +792,17 @@ impl GitFinalizeHandler {
         )
         .await;
     }
+
+    async fn clear_integ_record_if_removed(&self, key: &str, path: &Path) {
+        if path.exists() {
+            return;
+        }
+        if let Ok(mut store) = self.store.lock() {
+            if let Err(err) = store.set_runtime_kv(key, None) {
+                tracing::error!(key, error = %err, "failed to clear integration worktree record");
+            }
+        }
+    }
 }
 
 impl GitFinalizeHandler {
@@ -947,6 +958,14 @@ impl GitFinalizeHandler {
 
             let integ_path =
                 worktree_root.join(format!("_integ_{}_{}", task.id, Uuid::new_v4().simple()));
+            let integ_kv_key = format!("integ_worktree:{}", task.id);
+            if let Ok(mut store) = self.store.lock() {
+                if let Err(err) =
+                    store.set_runtime_kv(&integ_kv_key, Some(&integ_path.to_string_lossy()))
+                {
+                    tracing::error!(error = %err, "failed to persist integration worktree record");
+                }
+            }
             if let Err(err) = fs::create_dir_all(worktree_root) {
                 let _ = err;
                 let mut store = self.store.lock().expect("store lock");
@@ -1054,12 +1073,6 @@ impl GitFinalizeHandler {
                 };
             };
 
-            let integ_kv_key = format!("integ_worktree:{}", task.id);
-            {
-                let mut store = self.store.lock().expect("store lock");
-                let _ = store.set_runtime_kv(&integ_kv_key, Some(&integ_path.to_string_lossy()));
-            }
-
             let mut integ_task = task.clone();
             integ_task.base_oid = target_oid.to_owned();
             integ_task.candidate_oid = Some(planned_new_oid.clone());
@@ -1069,15 +1082,18 @@ impl GitFinalizeHandler {
                 .run(
                     &integ_task,
                     Some(&planned_new_oid),
-                    Duration::from_secs(self.config.runtime.validator_timeout_s),
-                    CancellationToken::new(),
+                    crate::platform::operation_limits(
+                        Duration::from_secs(self.config.runtime.validator_timeout_s),
+                        CancellationToken::new(),
+                    )
+                    .0,
+                    crate::platform::operation_limits(
+                        Duration::from_secs(self.config.runtime.validator_timeout_s),
+                        CancellationToken::new(),
+                    )
+                    .1,
                 )
                 .await;
-
-            {
-                let mut store = self.store.lock().expect("store lock");
-                let _ = store.set_runtime_kv(&integ_kv_key, None);
-            }
 
             let verified = if automatic && acceptance.passed {
                 let validated_head = resolve_oid(&integ_path, "HEAD").await.ok();
@@ -1109,8 +1125,16 @@ impl GitFinalizeHandler {
                     &integ_path,
                     target_oid,
                     Some(&planned_new_oid),
-                    Duration::from_secs(self.config.runtime.validator_timeout_s),
-                    CancellationToken::new(),
+                    crate::platform::operation_limits(
+                        Duration::from_secs(self.config.runtime.validator_timeout_s),
+                        CancellationToken::new(),
+                    )
+                    .0,
+                    crate::platform::operation_limits(
+                        Duration::from_secs(self.config.runtime.validator_timeout_s),
+                        CancellationToken::new(),
+                    )
+                    .1,
                 )
                 .await
                 .is_ok()
@@ -1119,6 +1143,8 @@ impl GitFinalizeHandler {
             };
             if !verified {
                 Self::cleanup_integ_worktree(repo_root, &integ_path).await;
+                self.clear_integ_record_if_removed(&integ_kv_key, &integ_path)
+                    .await;
                 let mut store = self.store.lock().expect("store lock");
                 let _ = store.complete_finalization(
                     &fin_id,
@@ -1144,6 +1170,8 @@ impl GitFinalizeHandler {
             };
             if planned_err {
                 Self::cleanup_integ_worktree(repo_root, &integ_path).await;
+                self.clear_integ_record_if_removed(&integ_kv_key, &integ_path)
+                    .await;
                 let mut store = self.store.lock().expect("store lock");
                 let _ = store.complete_finalization(
                     &fin_id,
@@ -1166,6 +1194,8 @@ impl GitFinalizeHandler {
                 .is_err()
             {
                 Self::cleanup_integ_worktree(repo_root, &integ_path).await;
+                self.clear_integ_record_if_removed(&integ_kv_key, &integ_path)
+                    .await;
                 let mut store = self.store.lock().expect("store lock");
                 let _ = store.complete_finalization(
                     &fin_id,
@@ -1187,33 +1217,48 @@ impl GitFinalizeHandler {
                 .await
                 .is_err()
             {
-                Self::cleanup_integ_worktree(repo_root, &integ_path).await;
-                let reason = if resolve_oid(repo_root, target_ref)
-                    .await
-                    .is_ok_and(|oid| oid != target_oid)
-                {
-                    "target_ref_drifted"
-                } else {
-                    "update_ref_failed"
-                };
-                let mut store = self.store.lock().expect("store lock");
-                let _ = store.complete_finalization(
-                    &fin_id,
-                    &task.id,
-                    FinalizeState::Pending,
-                    task.cleanup_state,
-                    None,
-                    reason,
-                );
-                return FinalizeOutcome {
-                    success: false,
-                    new_oid: None,
-                    cleanup_state: task.cleanup_state,
-                    reason_code: reason.to_owned(),
-                };
+                // A cancellation can arrive after the CAS succeeds. Re-read the ref before
+                // deciding whether the operation is retryable; never overwrite a confirmed
+                // merge with Pending in that window.
+                let observed = resolve_oid(repo_root, target_ref).await.ok();
+                if observed.is_none() {
+                    return FinalizeOutcome {
+                        success: false,
+                        new_oid: None,
+                        cleanup_state: CleanupState::CleanupPending,
+                        reason_code: "update_ref_unconfirmed".to_owned(),
+                    };
+                }
+                if observed.as_deref() != Some(planned_new_oid.as_str()) {
+                    Self::cleanup_integ_worktree(repo_root, &integ_path).await;
+                    self.clear_integ_record_if_removed(&integ_kv_key, &integ_path)
+                        .await;
+                    let reason = if observed.as_deref().is_some_and(|oid| oid != target_oid) {
+                        "target_ref_drifted"
+                    } else {
+                        "update_ref_failed"
+                    };
+                    let mut store = self.store.lock().expect("store lock");
+                    let _ = store.complete_finalization(
+                        &fin_id,
+                        &task.id,
+                        FinalizeState::Pending,
+                        task.cleanup_state,
+                        None,
+                        reason,
+                    );
+                    return FinalizeOutcome {
+                        success: false,
+                        new_oid: None,
+                        cleanup_state: task.cleanup_state,
+                        reason_code: reason.to_owned(),
+                    };
+                }
             }
 
             Self::cleanup_integ_worktree(repo_root, &integ_path).await;
+            self.clear_integ_record_if_removed(&integ_kv_key, &integ_path)
+                .await;
 
             let cleanup_state = match cleanup {
                 CleanupAction::Retain => CleanupState::Retained,
@@ -1255,7 +1300,10 @@ impl FinalizeHandler for GitFinalizeHandler {
         target_ref: &'a str,
         target_oid: &'a str,
     ) -> BoxFuture<'a, FinalizeOutcome> {
-        self.finalize_task_attempt(task, action, cleanup, target_ref, target_oid, false)
+        Box::pin(self.bounded(
+            &task.id,
+            self.finalize_task_attempt(task, action, cleanup, target_ref, target_oid, false),
+        ))
     }
 
     fn auto_merge<'a>(
@@ -1263,18 +1311,36 @@ impl FinalizeHandler for GitFinalizeHandler {
         task: &'a TaskRecord,
         target_oid: &'a str,
     ) -> BoxFuture<'a, FinalizeOutcome> {
-        self.finalize_task_attempt(
-            task,
-            FinalizeAction::Merge,
-            CleanupAction::Remove,
-            INTEGRATION_REF,
-            target_oid,
-            true,
-        )
+        Box::pin(self.bounded(
+            &task.id,
+            self.finalize_task_attempt(
+                task,
+                FinalizeAction::Merge,
+                CleanupAction::Remove,
+                INTEGRATION_REF,
+                target_oid,
+                true,
+            ),
+        ))
     }
 
-    #[allow(clippy::too_many_lines)]
     fn finalize_graph<'a>(
+        &'a self,
+        graph: &'a GraphRecord,
+        binding: &'a GraphDecisionBinding,
+        action: FinalizeAction,
+        cleanup: CleanupAction,
+    ) -> BoxFuture<'a, FinalizeOutcome> {
+        Box::pin(self.bounded(
+            &graph.id,
+            self.finalize_graph_inner(graph, binding, action, cleanup),
+        ))
+    }
+}
+
+impl GitFinalizeHandler {
+    #[allow(clippy::too_many_lines)]
+    fn finalize_graph_inner<'a>(
         &'a self,
         graph: &'a GraphRecord,
         binding: &'a GraphDecisionBinding,
@@ -1434,6 +1500,14 @@ impl FinalizeHandler for GitFinalizeHandler {
 
             let integ_path =
                 worktree_root.join(format!("_integ_{}_{}", graph.id, Uuid::new_v4().simple()));
+            let integ_kv_key = format!("integ_worktree:{}", graph.id);
+            if let Ok(mut store) = self.store.lock() {
+                if let Err(err) =
+                    store.set_runtime_kv(&integ_kv_key, Some(&integ_path.to_string_lossy()))
+                {
+                    tracing::error!(error = %err, "failed to persist graph integration worktree record");
+                }
+            }
             if fs::create_dir_all(worktree_root).is_err()
                 || run_git(
                     repo_root,
@@ -1450,6 +1524,8 @@ impl FinalizeHandler for GitFinalizeHandler {
                 .is_err()
             {
                 Self::cleanup_integ_worktree(repo_root, &integ_path).await;
+                self.clear_integ_record_if_removed(&integ_kv_key, &integ_path)
+                    .await;
                 let mut store = self.store.lock().expect("store lock");
                 let _ = store.complete_graph_finalization(
                     &fin_id,
@@ -1489,6 +1565,8 @@ impl FinalizeHandler for GitFinalizeHandler {
                     )
                     .await;
                     Self::cleanup_integ_worktree(repo_root, &integ_path).await;
+                    self.clear_integ_record_if_removed(&integ_kv_key, &integ_path)
+                        .await;
                     let mut store = self.store.lock().expect("store lock");
                     let _ = store.set_runtime_kv(
                         &format!("graph_merge_conflict:{}", graph.id),
@@ -1514,6 +1592,8 @@ impl FinalizeHandler for GitFinalizeHandler {
 
             let Ok(planned_new_oid) = resolve_oid(&integ_path, "HEAD").await else {
                 Self::cleanup_integ_worktree(repo_root, &integ_path).await;
+                self.clear_integ_record_if_removed(&integ_kv_key, &integ_path)
+                    .await;
                 let mut store = self.store.lock().expect("store lock");
                 let _ = store.complete_graph_finalization(
                     &fin_id,
@@ -1531,12 +1611,6 @@ impl FinalizeHandler for GitFinalizeHandler {
                     reason_code: "integ_head_unresolved".to_owned(),
                 };
             };
-
-            let integ_kv_key = format!("integ_worktree:{}", graph.id);
-            {
-                let mut store = self.store.lock().expect("store lock");
-                let _ = store.set_runtime_kv(&integ_kv_key, Some(&integ_path.to_string_lossy()));
-            }
 
             let mut union_checks = BTreeSet::new();
             let mut union_allowed = BTreeSet::new();
@@ -1583,18 +1657,23 @@ impl FinalizeHandler for GitFinalizeHandler {
                     .run(
                         &integ_task,
                         Some(&planned_new_oid),
-                        Duration::from_secs(self.config.runtime.validator_timeout_s),
-                        CancellationToken::new(),
+                        crate::platform::operation_limits(
+                            Duration::from_secs(self.config.runtime.validator_timeout_s),
+                            CancellationToken::new(),
+                        )
+                        .0,
+                        crate::platform::operation_limits(
+                            Duration::from_secs(self.config.runtime.validator_timeout_s),
+                            CancellationToken::new(),
+                        )
+                        .1,
                     )
                     .await;
 
-                {
-                    let mut store = self.store.lock().expect("store lock");
-                    let _ = store.set_runtime_kv(&integ_kv_key, None);
-                }
-
                 if !acceptance.passed {
                     Self::cleanup_integ_worktree(repo_root, &integ_path).await;
+                    self.clear_integ_record_if_removed(&integ_kv_key, &integ_path)
+                        .await;
                     let mut store = self.store.lock().expect("store lock");
                     let _ = store.complete_graph_finalization(
                         &fin_id,
@@ -1612,9 +1691,6 @@ impl FinalizeHandler for GitFinalizeHandler {
                         reason_code: "integration_acceptance_failed".to_owned(),
                     };
                 }
-            } else {
-                let mut store = self.store.lock().expect("store lock");
-                let _ = store.set_runtime_kv(&integ_kv_key, None);
             }
 
             let planned_err = {
@@ -1625,6 +1701,8 @@ impl FinalizeHandler for GitFinalizeHandler {
             };
             if planned_err {
                 Self::cleanup_integ_worktree(repo_root, &integ_path).await;
+                self.clear_integ_record_if_removed(&integ_kv_key, &integ_path)
+                    .await;
                 let mut store = self.store.lock().expect("store lock");
                 let _ = store.complete_graph_finalization(
                     &fin_id,
@@ -1648,6 +1726,8 @@ impl FinalizeHandler for GitFinalizeHandler {
                 .is_err()
             {
                 Self::cleanup_integ_worktree(repo_root, &integ_path).await;
+                self.clear_integ_record_if_removed(&integ_kv_key, &integ_path)
+                    .await;
                 let mut store = self.store.lock().expect("store lock");
                 let _ = store.complete_graph_finalization(
                     &fin_id,
@@ -1675,26 +1755,49 @@ impl FinalizeHandler for GitFinalizeHandler {
             .await
             .is_err()
             {
-                Self::cleanup_integ_worktree(repo_root, &integ_path).await;
-                let mut store = self.store.lock().expect("store lock");
-                let _ = store.complete_graph_finalization(
-                    &fin_id,
-                    &graph.id,
-                    FinalizeState::Pending,
-                    CleanupState::None,
-                    None,
-                    "update_ref_failed",
-                    &result_task_ids,
-                );
-                return FinalizeOutcome {
-                    success: false,
-                    new_oid: None,
-                    cleanup_state: CleanupState::None,
-                    reason_code: "update_ref_failed".to_owned(),
-                };
+                let observed = resolve_oid(repo_root, &binding.target_ref).await.ok();
+                if observed.is_none() {
+                    return FinalizeOutcome {
+                        success: false,
+                        new_oid: None,
+                        cleanup_state: CleanupState::CleanupPending,
+                        reason_code: "update_ref_unconfirmed".to_owned(),
+                    };
+                }
+                if observed.as_deref() != Some(planned_new_oid.as_str()) {
+                    Self::cleanup_integ_worktree(repo_root, &integ_path).await;
+                    self.clear_integ_record_if_removed(&integ_kv_key, &integ_path)
+                        .await;
+                    let reason = if observed
+                        .as_deref()
+                        .is_some_and(|oid| oid != binding.old_target_oid)
+                    {
+                        "target_ref_drifted"
+                    } else {
+                        "update_ref_failed"
+                    };
+                    let mut store = self.store.lock().expect("store lock");
+                    let _ = store.complete_graph_finalization(
+                        &fin_id,
+                        &graph.id,
+                        FinalizeState::Pending,
+                        CleanupState::None,
+                        None,
+                        reason,
+                        &result_task_ids,
+                    );
+                    return FinalizeOutcome {
+                        success: false,
+                        new_oid: None,
+                        cleanup_state: CleanupState::None,
+                        reason_code: reason.to_owned(),
+                    };
+                }
             }
 
             Self::cleanup_integ_worktree(repo_root, &integ_path).await;
+            self.clear_integ_record_if_removed(&integ_kv_key, &integ_path)
+                .await;
 
             let mut overall_cleanup = match cleanup {
                 CleanupAction::Retain => CleanupState::Retained,
@@ -1736,6 +1839,42 @@ impl FinalizeHandler for GitFinalizeHandler {
                 reason_code: "merged".to_owned(),
             }
         })
+    }
+}
+
+impl GitFinalizeHandler {
+    async fn bounded(&self, id: &str, future: BoxFuture<'_, FinalizeOutcome>) -> FinalizeOutcome {
+        let cancel = crate::platform::REQUEST_CANCEL
+            .try_with(Clone::clone)
+            .unwrap_or_default();
+        let (remaining, inherited_cancel) = crate::platform::operation_limits(
+            Duration::from_secs(self.config.runtime.finalize_timeout_s),
+            cancel.clone(),
+        );
+        let context = crate::platform::OperationContext {
+            deadline: tokio::time::Instant::now() + remaining,
+            cancel: inherited_cancel.clone(),
+        };
+        let deadline = context.deadline;
+        let mut outcome = crate::platform::OPERATION.scope(context, future).await;
+        if !outcome.success {
+            if inherited_cancel.is_cancelled() {
+                outcome.reason_code = "finalize_canceled".to_owned();
+            } else if tokio::time::Instant::now() >= deadline {
+                outcome.reason_code = "finalize_timeout".to_owned();
+            }
+        }
+        if let Ok(mut store) = self.store.lock() {
+            if let Err(err) = store.record_finalize_diagnostic(id, &outcome.reason_code) {
+                tracing::error!(object_id = id, error = %err, "failed to persist finalize diagnostic");
+                outcome.success = false;
+                outcome.reason_code = "store_error".to_owned();
+            }
+        } else {
+            outcome.success = false;
+            outcome.reason_code = "store_error".to_owned();
+        }
+        outcome
     }
 }
 

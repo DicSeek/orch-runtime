@@ -144,6 +144,18 @@ impl GemLatchExecutor {
             return AttemptOutcome::timed_out();
         }
 
+        if output.stdout_truncated || output.stderr_truncated {
+            return AttemptOutcome::ChannelFault {
+                failure_class: FailureClass::ExecutionError,
+                detail: format!(
+                    "gemlatch output incomplete (stdout_truncated={}, stderr_truncated={})",
+                    output.stdout_truncated, output.stderr_truncated
+                ),
+                retry_after_s: None,
+                usage: None,
+            };
+        }
+
         let report_content = fs::read_to_string(&report_path).ok();
         let raw_receipt = String::from_utf8_lossy(&output.stdout).into_owned();
         let sanitized_receipt =
@@ -153,7 +165,7 @@ impl GemLatchExecutor {
                 "{}/gemlatch_receipt_attempt_{}.json",
                 req.task.id, req.attempt_no
             );
-            let _ = publish_artifact(
+            if let Err(err) = publish_artifact(
                 &mut store,
                 &self.config.runtime.artifact_root,
                 &req.task.id,
@@ -162,7 +174,9 @@ impl GemLatchExecutor {
                 &rel_path,
                 None,
                 sanitized_receipt.as_bytes(),
-            );
+            ) {
+                tracing::error!(task_id = %req.task.id, error = %err, "failed to publish gemlatch receipt");
+            }
         }
 
         match parse_gemlatch_output(

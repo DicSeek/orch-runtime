@@ -16,7 +16,7 @@ pub const MAX_QUALITY_REPAIRS: u32 = 2;
 
 macro_rules! wire_enum {
     ($name:ident { $($variant:ident = $value:literal),+ $(,)? }) => {
-        #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+        #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize, schemars::JsonSchema)]
         pub enum $name {
             $(#[serde(rename = $value)] $variant),+
         }
@@ -84,7 +84,7 @@ wire_enum!(Acceptance {
     NotRun = "not_run",
 });
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct WorkerUsage {
     pub input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
@@ -248,7 +248,7 @@ impl Default for TaskDefaults {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskBrief {
     pub schema_version: u32,
@@ -471,7 +471,7 @@ pub(crate) fn validate_timeout(field: &'static str, seconds: u64) -> Result<(), 
     Ok(())
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct Receipt {
     pub schema_version: u32,
     pub id: String,
@@ -500,7 +500,7 @@ pub struct Receipt {
     pub truncated: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct MergeReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_merged: Option<bool>,
@@ -516,7 +516,7 @@ pub struct MergeReceipt {
     pub baseline_status: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct DiffSummary {
     pub files: u64,
     pub added: u64,
@@ -524,7 +524,7 @@ pub struct DiffSummary {
     pub net_lines: i64,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct ReviewSummary {
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -625,7 +625,7 @@ fn update_if_fits(
     Ok(true)
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GraphNodeSpec {
     pub node_id: String,
@@ -638,7 +638,7 @@ pub struct GraphNodeSpec {
     pub review_of: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GraphSpec {
     pub schema_version: u32,

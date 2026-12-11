@@ -10,6 +10,42 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+// Shared by every nested Git command and acceptance check in a finalization.
+// Cooperative cancellation lets the command runner reap the complete Job Object
+// before the finalizer records its recoverable outcome.
+#[derive(Clone)]
+pub struct OperationContext {
+    pub deadline: tokio::time::Instant,
+    pub cancel: CancellationToken,
+}
+
+tokio::task_local! {
+    pub static OPERATION: OperationContext;
+    pub static REQUEST_CANCEL: CancellationToken;
+}
+
+pub fn operation_limits(
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> (Duration, CancellationToken) {
+    OPERATION
+        .try_with(|ctx| {
+            (
+                timeout.min(
+                    ctx.deadline
+                        .saturating_duration_since(tokio::time::Instant::now()),
+                ),
+                ctx.cancel.clone(),
+            )
+        })
+        .unwrap_or_else(|_| {
+            (
+                timeout,
+                REQUEST_CANCEL.try_with(Clone::clone).unwrap_or(cancel),
+            )
+        })
+}
+
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn path_identity(path: &Path) -> String {
@@ -125,6 +161,7 @@ pub struct CommandSpec {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    pub env_allowlist: Option<Vec<String>>,
     pub stdin_bytes: Option<Vec<u8>>,
     pub max_output_bytes: usize,
     pub(crate) batch_invocation: Option<(PathBuf, Vec<String>)>,
@@ -137,6 +174,7 @@ impl CommandSpec {
             args,
             cwd: cwd.into(),
             env: BTreeMap::new(),
+            env_allowlist: None,
             stdin_bytes: None,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             batch_invocation: None,
@@ -153,6 +191,7 @@ impl CommandSpec {
             args: args.clone(),
             cwd: cwd.into(),
             env: BTreeMap::new(),
+            env_allowlist: None,
             stdin_bytes: None,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             batch_invocation: Some((batch_program.into(), args)),
@@ -179,8 +218,21 @@ pub enum CommandTimeout {
 }
 
 impl CommandOutput {
+    pub fn evidence(&self) -> serde_json::Value {
+        serde_json::json!({"exit_code":self.exit_code,"timed_out":self.timed_out,"canceled":self.canceled,
+            "stdout_truncated":self.stdout_truncated,"stderr_truncated":self.stderr_truncated,
+            "complete":!self.stdout_truncated && !self.stderr_truncated,
+            "stdout_retained_bytes":self.stdout.len(),"stderr_retained_bytes":self.stderr.len(),
+            "stdout_retained_sha256":hex::encode(Sha256::digest(&self.stdout)),
+            "stderr_retained_sha256":hex::encode(Sha256::digest(&self.stderr))})
+    }
+
     pub fn success(&self) -> bool {
-        !self.timed_out && !self.canceled && self.exit_code == Some(0)
+        !self.timed_out
+            && !self.canceled
+            && !self.stdout_truncated
+            && !self.stderr_truncated
+            && self.exit_code == Some(0)
     }
 }
 
@@ -620,7 +672,7 @@ mod win32 {
         }
         cmd_line.push(0);
 
-        let env_block = build_env_block(&spec.env);
+        let env_block = build_env_block(&spec.env, spec.env_allowlist.as_deref());
         let cwd_w = to_wide_null(spec.cwd.as_os_str());
 
         let mut si: STARTUPINFOEXW = unsafe { zeroed() };
@@ -737,7 +789,21 @@ mod win32 {
         cancel_token: CancellationToken,
         observe_stdout: impl FnMut(&[u8]) + Send + 'static,
     ) -> Result<CommandOutput, PlatformError> {
+        let (wall_timeout, cancel_token) = operation_limits(wall_timeout, cancel_token);
+        if wall_timeout.is_zero() || cancel_token.is_cancelled() {
+            return Ok(CommandOutput {
+                exit_code: None,
+                stdout: vec![],
+                stderr: vec![],
+                stdout_truncated: false,
+                stderr_truncated: false,
+                timed_out: wall_timeout.is_zero(),
+                timeout_kind: wall_timeout.is_zero().then_some(CommandTimeout::Wall),
+                canceled: cancel_token.is_cancelled(),
+            });
+        }
         let started = Instant::now();
+        tracing::debug!(program = %spec.program.display(), cwd = %spec.cwd.display(), timeout_ms = wall_timeout.as_millis(), "starting external command");
         let activity = idle_timeout.map(|_| Arc::new(Mutex::new(started)));
         let mut job = JobGuard::create()?;
         let spawned = spawn_in_job(&spec, &job, activity.clone(), observe_stdout)?;
@@ -786,8 +852,14 @@ mod win32 {
         };
 
         let _ = spawned.stdin_thread.join();
-        let (stdout, stdout_truncated) = spawned.stdout_thread.join().unwrap_or_default();
-        let (stderr, stderr_truncated) = spawned.stderr_thread.join().unwrap_or_default();
+        let (stdout, stdout_truncated) = spawned
+            .stdout_thread
+            .join()
+            .unwrap_or_else(|_| (vec![], true));
+        let (stderr, stderr_truncated) = spawned
+            .stderr_thread
+            .join()
+            .unwrap_or_else(|_| (vec![], true));
 
         Ok(CommandOutput {
             exit_code,
@@ -941,7 +1013,12 @@ mod win32 {
                         truncated = true;
                     }
                 }
-                Err(_) => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    tracing::error!(error = %err, "process output incomplete");
+                    truncated = true;
+                    break;
+                }
             }
         }
         (out, truncated)
@@ -1030,12 +1107,20 @@ mod win32 {
         cmd.push(b'"' as u16);
     }
 
-    fn build_env_block(overrides: &BTreeMap<String, String>) -> Option<Vec<u16>> {
-        if overrides.is_empty() {
+    fn build_env_block(
+        overrides: &BTreeMap<String, String>,
+        allowlist: Option<&[String]>,
+    ) -> Option<Vec<u16>> {
+        if overrides.is_empty() && allowlist.is_none() {
             return None;
         }
         let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
         for (k, v) in std::env::vars() {
+            if allowlist
+                .is_some_and(|names| !names.iter().any(|name| name.eq_ignore_ascii_case(&k)))
+            {
+                continue;
+            }
             merged.insert(k.to_ascii_uppercase(), (k, v));
         }
         for (k, v) in overrides {
@@ -1046,6 +1131,9 @@ mod win32 {
             block.extend(k.encode_utf16());
             block.push(b'=' as u16);
             block.extend(v.encode_utf16());
+            block.push(0);
+        }
+        if block.is_empty() {
             block.push(0);
         }
         block.push(0);

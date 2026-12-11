@@ -27,4 +27,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
-        run: cargo test --locked
+        run: cargo test --all-targets --locked -- --include-ignored
+      - name: Release build
+        run: cargo build --release --locked
+      - name: Test summary
+        shell: pwsh
+        run: |
+          $summary = cargo test --all-targets --locked -- --list 2>&1
+          $count = ($summary | Select-String -Pattern ': test$|: benchmark$').Count
+          "Discovered tests: $count"

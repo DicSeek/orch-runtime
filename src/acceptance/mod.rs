@@ -208,6 +208,7 @@ impl AcceptanceRunner for RealAcceptanceRunner {
                 };
 
                 let mut spec = CommandSpec::new(program, args.to_vec(), &worktree_path);
+                spec.env_allowlist = self.config.runtime.acceptance_env_allowlist.clone();
                 if let Some(target_dir) = &repo_cfg.cargo_target_dir {
                     spec.env.insert(
                         "CARGO_TARGET_DIR".to_owned(),
@@ -215,7 +216,69 @@ impl AcceptanceRunner for RealAcceptanceRunner {
                     );
                 }
 
-                match run_command_in_job(spec, remaining, cancel.clone()).await {
+                let output = run_command_in_job(spec, remaining, cancel.clone()).await;
+                if let Ok(out) = &output {
+                    let mut evidence = out.evidence();
+                    evidence["check_id"] = serde_json::json!(check_id);
+                    evidence["cwd"] = serde_json::json!(worktree_path);
+                    evidence["stdout_excerpt"] =
+                        serde_json::json!(crate::executors::sanitize_and_bound(
+                            &String::from_utf8_lossy(&out.stdout),
+                            &self.config,
+                            4096
+                        ));
+                    evidence["stderr_excerpt"] =
+                        serde_json::json!(crate::executors::sanitize_and_bound(
+                            &String::from_utf8_lossy(&out.stderr),
+                            &self.config,
+                            4096
+                        ));
+                    let evidence_task_id = {
+                        let store = self.store.lock().expect("store lock");
+                        if store.get_task_record(&task.id).is_ok() {
+                            task.id.clone()
+                        } else {
+                            match store.list_graph_tasks(&task.id) {
+                                Ok(tasks) => tasks
+                                    .into_iter()
+                                    .find(|node| node.node_id == task.node_id)
+                                    .map(|node| node.id)
+                                    .unwrap_or_else(|| task.id.clone()),
+                                Err(_) => task.id.clone(),
+                            }
+                        }
+                    };
+                    let published = crate::artifacts::publish_artifact(
+                        &mut self.store.lock().expect("store lock"),
+                        &self.config.runtime.artifact_root,
+                        &evidence_task_id,
+                        None,
+                        "check_evidence",
+                        &format!(
+                            "{}/checks/{}.json",
+                            evidence_task_id,
+                            uuid::Uuid::new_v4().simple()
+                        ),
+                        candidate_oid,
+                        evidence.to_string().as_bytes(),
+                    );
+                    if let Err(err) = published {
+                        checks_summary.insert(check_id.clone(), "evidence_error".into());
+                        return AcceptanceOutcome {
+                            passed: false,
+                            checks_summary,
+                            failure_feedback: Some(format!(
+                                "check evidence could not be published: {err}"
+                            )),
+                            diff_stats: None,
+                        };
+                    }
+                }
+                match output {
+                    Ok(out) if out.stdout_truncated || out.stderr_truncated => {
+                        checks_summary.insert(check_id.clone(), "output_incomplete".to_owned());
+                        return AcceptanceOutcome { passed: false, checks_summary, failure_feedback: Some(format!("check {check_id}: output incomplete (stdout_truncated={}, stderr_truncated={})", out.stdout_truncated, out.stderr_truncated)), diff_stats: None };
+                    }
                     Ok(out) if out.success() => {
                         checks_summary.insert(check_id.clone(), "pass".to_owned());
                     }
@@ -242,7 +305,8 @@ impl AcceptanceRunner for RealAcceptanceRunner {
                         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
                         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
                         let detail = if stderr.is_empty() { stdout } else { stderr };
-                        let snippet: String = detail.chars().take(600).collect();
+                        let snippet =
+                            crate::executors::sanitize_and_bound(&detail, &self.config, 600);
                         return AcceptanceOutcome {
                             passed: false,
                             checks_summary,

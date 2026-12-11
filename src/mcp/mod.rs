@@ -1,10 +1,19 @@
-use std::{collections::BTreeMap, future::Future, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    future::Future,
+    sync::Arc,
+};
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::{mpsc, Mutex as AsyncMutex},
+    task::JoinSet,
+};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     domain::{
@@ -19,41 +28,236 @@ use crate::{
     submission,
 };
 
-pub(crate) async fn serve_stdio_with<Fut: Future<Output = Option<Value>>>(
-    handle: impl Fn(Value) -> Fut,
-) -> Result<(), std::io::Error> {
-    let mut stdout = tokio::io::stdout();
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(req) => handle(req).await,
-            Err(err) => Some(jsonrpc_error(
-                Value::Null,
-                -32700,
-                &format!("parse error: {err}"),
-            )),
-        };
-        if let Some(resp) = response {
-            let mut serialized = resp.to_string();
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DispatchArgs {
+    request_id: String,
+    brief: TaskBrief,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GraphDispatchArgs {
+    schema_version: u32,
+    repo_id: String,
+    nodes: Vec<crate::domain::GraphNodeSpec>,
+    result_node_ids: Vec<String>,
+    #[serde(default)]
+    graph_deadline_s: Option<u64>,
+    #[serde(default)]
+    auto_merge: Option<crate::domain::AutoMerge>,
+    request_id: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct StatusArgs {
+    id: String,
+    #[serde(default)]
+    cursor: Option<u64>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CollectArgs {
+    id: String,
+    #[serde(default)]
+    node_id: Option<String>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CancelArgs {
+    request_id: String,
+    id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FinalizeArgs {
+    request_id: String,
+    id: String,
+    action: FinalizeAction,
+    decision_token: String,
+    cleanup: CleanupAction,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HealthArgs {
+    #[serde(default)]
+    channel: Option<Worker>,
+}
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct LedgerArgs {
+    from_utc: DateTime<Utc>,
+    to_utc: DateTime<Utc>,
+    #[serde(default)]
+    repo_id: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+pub(crate) async fn serve_stdio_with<F, Fut>(handle: F) -> Result<(), std::io::Error>
+where
+    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Option<Value>> + Send + 'static,
+{
+    serve_io_with(
+        handle,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        CancellationToken::new(),
+    )
+    .await
+}
+
+pub(crate) async fn serve_io_with<R, W, F, Fut>(
+    handle: F,
+    input: R,
+    output: W,
+    shutdown: CancellationToken,
+) -> Result<(), std::io::Error>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+    F: Fn(Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Option<Value>> + Send + 'static,
+{
+    let handle = Arc::new(handle);
+    let mut lines = BufReader::new(input).lines();
+    let (tx, mut rx) = mpsc::channel::<Value>(128);
+    let requests: Arc<AsyncMutex<HashMap<String, CancellationToken>>> = Arc::default();
+    let mut writer = tokio::spawn(async move {
+        let mut stdout = output;
+        while let Some(resp) = rx.recv().await {
+            let mut serialized = serde_json::to_string(&resp).unwrap_or_else(|_| r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"serialization error"}}"#.to_owned());
             serialized.push('\n');
             stdout.write_all(serialized.as_bytes()).await?;
             stdout.flush().await?;
         }
+        Ok::<(), std::io::Error>(())
+    });
+    let mut pending = JoinSet::new();
+    let mut writer_result = None;
+    let mut read_error = None;
+    let mut input_eof = false;
+    loop {
+        let line = tokio::select! {
+            result = lines.next_line() => match result {
+                Ok(Some(line)) => line,
+                Ok(None) => { input_eof = true; break }
+                Err(err) => { read_error = Some(err); break; }
+            },
+            _ = shutdown.cancelled() => break,
+            result = &mut writer => { writer_result = Some(result); break; }
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req = match serde_json::from_str::<Value>(trimmed) {
+            Ok(req) => req,
+            Err(err) => {
+                tx.send(jsonrpc_error(
+                    Value::Null,
+                    -32700,
+                    &format!("parse error: {err}"),
+                ))
+                .await
+                .map_err(std::io::Error::other)?;
+                continue;
+            }
+        };
+        if req.get("method").and_then(Value::as_str) == Some("notifications/cancelled") {
+            if let Some(id) = req.pointer("/params/requestId") {
+                if let Some(token) = requests.lock().await.get(&id.to_string()) {
+                    token.cancel();
+                }
+            }
+            continue;
+        }
+        if req.get("id").is_none() {
+            continue;
+        }
+        let id_key = req["id"].to_string();
+        if requests.lock().await.contains_key(&id_key) {
+            tx.send(jsonrpc_error(
+                req["id"].clone(),
+                -32600,
+                "duplicate in-flight request ID",
+            ))
+            .await
+            .map_err(std::io::Error::other)?;
+            continue;
+        }
+        if requests.lock().await.len() >= 128 {
+            tx.send(jsonrpc_error(
+                req["id"].clone(),
+                -32000,
+                "too many in-flight requests; retry later",
+            ))
+            .await
+            .map_err(std::io::Error::other)?;
+            continue;
+        }
+        let token = CancellationToken::new();
+        requests.lock().await.insert(id_key.clone(), token.clone());
+        let handle = Arc::clone(&handle);
+        let tx = tx.clone();
+        let requests = Arc::clone(&requests);
+        pending.spawn(async move {
+            let response = crate::platform::REQUEST_CANCEL
+                .scope(token, handle(req))
+                .await;
+            if let Some(response) = response {
+                let _ = tx.send(response).await;
+            }
+            requests.lock().await.remove(&id_key);
+        });
+        while let Some(result) = pending.try_join_next() {
+            if let Err(err) = result {
+                tracing::error!(error = %err, "MCP request task failed");
+            }
+        }
+    }
+    if !input_eof {
+        for token in requests.lock().await.values() {
+            token.cancel();
+        }
+    }
+    while let Some(result) = pending.join_next().await {
+        if let Err(err) = result {
+            tracing::error!(error = %err, "MCP request task failed");
+        }
+    }
+    drop(tx);
+    match writer_result {
+        Some(result) => result,
+        None => writer.await,
+    }
+    .map_err(std::io::Error::other)??;
+    if let Some(err) = read_error {
+        return Err(err);
     }
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct McpServer {
     scheduler: Arc<Scheduler>,
+    finalize_locks: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
 }
 
 impl McpServer {
     pub fn new(scheduler: Arc<Scheduler>) -> Self {
-        Self { scheduler }
+        Self {
+            scheduler,
+            finalize_locks: Arc::default(),
+        }
     }
 
     pub fn scheduler(&self) -> &Arc<Scheduler> {
@@ -61,7 +265,12 @@ impl McpServer {
     }
 
     pub async fn serve_stdio(&self) -> Result<(), std::io::Error> {
-        serve_stdio_with(|req| async move { self.handle_request(&req).await }).await
+        let server = self.clone();
+        serve_stdio_with(move |req| {
+            let server = server.clone();
+            async move { server.handle_request(&req).await }
+        })
+        .await
     }
 
     pub async fn handle_request(&self, req: &Value) -> Option<Value> {
@@ -121,7 +330,20 @@ impl McpServer {
             "task_status" => self.tool_task_status(args),
             "task_collect" => self.tool_task_collect(args).await,
             "task_cancel" => self.tool_task_cancel(args),
-            "task_finalize" => self.tool_task_finalize(args).await,
+            "task_finalize" => {
+                let context = crate::platform::OperationContext {
+                    deadline: tokio::time::Instant::now()
+                        + std::time::Duration::from_secs(
+                            self.scheduler.config().runtime.finalize_timeout_s,
+                        ),
+                    cancel: crate::platform::REQUEST_CANCEL
+                        .try_with(Clone::clone)
+                        .unwrap_or_default(),
+                };
+                crate::platform::OPERATION
+                    .scope(context, self.tool_task_finalize(args))
+                    .await
+            }
             "channel_health" => self.tool_channel_health(args).await,
             "ledger_report" => self.tool_ledger_report(args),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
@@ -131,14 +353,7 @@ impl McpServer {
     }
 
     async fn tool_dispatch(&self, args: Value) -> Value {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Args {
-            request_id: String,
-            brief: TaskBrief,
-        }
-
-        let parsed: Args = match serde_json::from_value(args) {
+        let parsed: DispatchArgs = match serde_json::from_value(args) {
             Ok(v) => v,
             Err(err) => return tool_err("invalid_arguments", &err.to_string()),
         };
@@ -189,18 +404,24 @@ impl McpServer {
     }
 
     fn tool_dispatch_graph(&self, args: Value) -> Value {
-        let parsed: GraphSpec = match serde_json::from_value(args) {
+        let wire: GraphDispatchArgs = match serde_json::from_value(args) {
             Ok(v) => v,
             Err(err) => return tool_err("invalid_arguments", &err.to_string()),
         };
-
-        let Some(request_id) = parsed.request_id.as_deref() else {
-            return tool_err("validation_error", "request_id is required");
+        let request_id = wire.request_id.clone();
+        let parsed = GraphSpec {
+            schema_version: wire.schema_version,
+            repo_id: wire.repo_id,
+            nodes: wire.nodes,
+            result_node_ids: wire.result_node_ids,
+            graph_deadline_s: wire.graph_deadline_s,
+            auto_merge: wire.auto_merge,
+            request_id: Some(request_id.clone()),
         };
         let outcome = submission::enqueue_graph(
             self.scheduler.store(),
             self.scheduler.config(),
-            request_id,
+            &request_id,
             &parsed,
         );
 
@@ -241,21 +462,18 @@ impl McpServer {
     }
 
     fn tool_task_status(&self, args: Value) -> Value {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Args {
-            id: String,
-            #[serde(default)]
-            #[allow(dead_code)]
-            cursor: Option<u64>,
-        }
-
-        let parsed: Args = match serde_json::from_value(args) {
+        let parsed: StatusArgs = match serde_json::from_value(args) {
             Ok(v) => v,
             Err(err) => return tool_err("invalid_arguments", &err.to_string()),
         };
 
         let store = self.scheduler.store().lock().expect("store lock");
+        let (events, next_cursor, has_more) =
+            match store.status_events(&parsed.id, parsed.cursor.unwrap_or(0)) {
+                Ok(page) => page,
+                Err(StoreError::InvalidQuery(msg)) => return tool_err("invalid_arguments", &msg),
+                Err(err) => return tool_err("store_error", &err.to_string()),
+            };
         match store.get_task_record(&parsed.id) {
             Ok(task) => {
                 let elapsed_ms = (Utc::now() - task.created_at).num_milliseconds().max(0) as u64;
@@ -265,6 +483,8 @@ impl McpServer {
                     "finalize_state": task.finalize_state,
                     "reason_code": task.reason_code,
                     "event_seq": task.last_event_seq,
+                    "events": events, "next_cursor": next_cursor, "has_more": has_more,
+                    "cleanup_state": task.cleanup_state,
                     "quality_repairs": task.quality_repairs,
                     "elapsed_ms": elapsed_ms
                 }))
@@ -294,6 +514,8 @@ impl McpServer {
                         "finalize_state": graph.finalize_state,
                         "reason_code": graph.reason_code,
                         "event_seq": graph.last_event_seq,
+
+                        "events": events, "next_cursor": next_cursor, "has_more": has_more,
                         "elapsed_ms": elapsed_ms,
                         "nodes": nodes
                     }))
@@ -308,15 +530,7 @@ impl McpServer {
     }
 
     async fn tool_task_collect(&self, args: Value) -> Value {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Args {
-            id: String,
-            #[serde(default)]
-            node_id: Option<String>,
-        }
-
-        let parsed: Args = match serde_json::from_value(args) {
+        let parsed: CollectArgs = match serde_json::from_value(args) {
             Ok(v) => v,
             Err(err) => return tool_err("invalid_arguments", &err.to_string()),
         };
@@ -344,16 +558,7 @@ impl McpServer {
     }
 
     fn tool_task_cancel(&self, args: Value) -> Value {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Args {
-            request_id: String,
-            id: String,
-            #[serde(default)]
-            reason: Option<String>,
-        }
-
-        let parsed: Args = match serde_json::from_value(args) {
+        let parsed: CancelArgs = match serde_json::from_value(args) {
             Ok(v) => v,
             Err(err) => return tool_err("invalid_arguments", &err.to_string()),
         };
@@ -410,21 +615,23 @@ impl McpServer {
     }
 
     async fn tool_task_finalize(&self, args: Value) -> Value {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Args {
-            request_id: String,
-            id: String,
-            action: FinalizeAction,
-            decision_token: String,
-            cleanup: CleanupAction,
-        }
-
-        let parsed: Args = match serde_json::from_value(args) {
+        let parsed: FinalizeArgs = match serde_json::from_value(args) {
             Ok(v) => v,
             Err(err) => return tool_err("invalid_arguments", &err.to_string()),
         };
 
+        let lock = {
+            self.finalize_locks
+                .lock()
+                .await
+                .entry(parsed.id.clone())
+                .or_default()
+                .clone()
+        };
+        let cancel = crate::platform::REQUEST_CANCEL
+            .try_with(Clone::clone)
+            .unwrap_or_default();
+        let _guard = tokio::select! {guard=lock.lock()=>guard,_=cancel.cancelled()=>return tool_err("finalize_canceled","canceled while waiting"),_ = tokio::time::sleep(crate::platform::operation_limits(std::time::Duration::from_secs(self.scheduler.config().runtime.finalize_timeout_s),cancel.clone()).0)=>return tool_err("finalize_timeout","budget exhausted while waiting")};
         let payload_sha = hash_json(&json!({
             "id": parsed.id,
             "action": parsed.action,
@@ -578,6 +785,25 @@ impl McpServer {
                     FinalizeState::Pending
                 };
 
+                // A finalizer may have completed the CAS while cancellation or timeout
+                // interrupted the response path. Preserve the persisted `merging` marker so
+                // startup reconciliation can inspect the ref instead of retrying blindly.
+                if !outcome.success
+                    && self
+                        .scheduler
+                        .store()
+                        .lock()
+                        .expect("store lock")
+                        .get_task_record(&task.id)
+                        .map(|current| current.finalize_state == FinalizeState::Merging)
+                        .unwrap_or(false)
+                {
+                    return tool_err(
+                        &outcome.reason_code,
+                        &format!("finalization interrupted: {}", outcome.reason_code),
+                    );
+                }
+
                 let record = NewFinalizationRecord {
                     task_id: task.id.clone(),
                     approved_digest: parsed.decision_token.clone(),
@@ -649,6 +875,17 @@ impl McpServer {
                     .collect();
 
                 let mut store = self.scheduler.store().lock().expect("store lock");
+                if !outcome.success
+                    && store
+                        .get_graph_record(&graph.id)
+                        .map(|current| current.finalize_state == FinalizeState::Merging)
+                        .unwrap_or(false)
+                {
+                    return tool_err(
+                        &outcome.reason_code,
+                        &format!("graph finalization interrupted: {}", outcome.reason_code),
+                    );
+                }
                 let updated_graph = match store.finalize_graph(
                     &graph.id,
                     &parsed.decision_token,
@@ -704,14 +941,7 @@ impl McpServer {
     }
 
     async fn tool_channel_health(&self, args: Value) -> Value {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Args {
-            #[serde(default)]
-            channel: Option<Worker>,
-        }
-
-        let parsed: Args = match serde_json::from_value(args) {
+        let parsed: HealthArgs = match serde_json::from_value(args) {
             Ok(v) => v,
             Err(err) => return tool_err("invalid_arguments", &err.to_string()),
         };
@@ -746,30 +976,22 @@ impl McpServer {
     }
 
     fn tool_ledger_report(&self, args: Value) -> Value {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Args {
-            from_utc: DateTime<Utc>,
-            to_utc: DateTime<Utc>,
-            #[serde(default)]
-            #[allow(dead_code)]
-            repo_id: Option<String>,
-            #[serde(default)]
-            #[allow(dead_code)]
-            channel: Option<String>,
-            #[serde(default)]
-            #[allow(dead_code)]
-            cursor: Option<String>,
-        }
-
-        let parsed: Args = match serde_json::from_value(args) {
+        let parsed: LedgerArgs = match serde_json::from_value(args) {
             Ok(v) => v,
             Err(err) => return tool_err("invalid_arguments", &err.to_string()),
         };
 
         let store = self.scheduler.store().lock().expect("store lock");
-        match store.ledger_report(parsed.from_utc, parsed.to_utc) {
+        match store.ledger_report_filtered(
+            parsed.from_utc,
+            parsed.to_utc,
+            parsed.repo_id.as_deref(),
+            parsed.channel.as_deref(),
+            parsed.cursor.as_deref(),
+            parsed.limit.unwrap_or(100),
+        ) {
             Ok(report) => tool_ok_json(json!(report)),
+            Err(StoreError::InvalidQuery(msg)) => tool_err("invalid_arguments", &msg),
             Err(err) => tool_err("store_error", &err.to_string()),
         }
     }
@@ -806,7 +1028,8 @@ fn tool_err(code: &str, message: &str) -> Value {
             "type": "text",
             "text": json!({
                 "error": code,
-                "message": message
+                "message": message,
+                "retryable": retryable_error(code)
             }).to_string()
         }],
         "isError": true
@@ -816,7 +1039,8 @@ fn tool_err(code: &str, message: &str) -> Value {
 fn tool_err_with_details(code: &str, message: &str, details: Value) -> Value {
     let mut obj = json!({
         "error": code,
-        "message": message
+        "message": message,
+        "retryable": retryable_error(code)
     });
     if let (Some(dst), Some(src)) = (obj.as_object_mut(), details.as_object()) {
         for (k, v) in src {
@@ -830,6 +1054,19 @@ fn tool_err_with_details(code: &str, message: &str, details: Value) -> Value {
         }],
         "isError": true
     })
+}
+
+fn retryable_error(code: &str) -> bool {
+    matches!(
+        code,
+        "store_error"
+            | "runtime_unavailable"
+            | "finalize_timeout"
+            | "finalize_canceled"
+            | "update_ref_failed"
+            | "cleanup_pending"
+            | "channel_unavailable"
+    )
 }
 
 fn hash_json(val: &Value) -> String {
@@ -851,7 +1088,7 @@ fn tool_definitions() -> Value {
             }
         }
     });
-    json!([
+    let mut definitions = json!([
         {
             "name": "dispatch",
             "description": "Validate and idempotently enqueue a single task brief.",
@@ -892,7 +1129,7 @@ fn tool_definitions() -> Value {
                 "required": ["id"],
                 "properties": {
                     "id": { "type": "string" },
-                    "cursor": { "type": "integer" }
+                    "cursor": { "type": "integer", "minimum": 0 }
                 }
             }
         },
@@ -957,9 +1194,55 @@ fn tool_definitions() -> Value {
                     "to_utc": { "type": "string" },
                     "repo_id": { "type": "string" },
                     "channel": { "type": "string" },
-                    "cursor": { "type": "string" }
+                    "cursor": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 }
                 }
             }
         }
-    ])
+    ]);
+    let schemas = [
+        (
+            "dispatch",
+            serde_json::to_value(schemars::schema_for!(DispatchArgs)).unwrap_or_default(),
+        ),
+        (
+            "dispatch_graph",
+            serde_json::to_value(schemars::schema_for!(GraphDispatchArgs)).unwrap_or_default(),
+        ),
+        (
+            "task_status",
+            serde_json::to_value(schemars::schema_for!(StatusArgs)).unwrap_or_default(),
+        ),
+        (
+            "task_collect",
+            serde_json::to_value(schemars::schema_for!(CollectArgs)).unwrap_or_default(),
+        ),
+        (
+            "task_cancel",
+            serde_json::to_value(schemars::schema_for!(CancelArgs)).unwrap_or_default(),
+        ),
+        (
+            "task_finalize",
+            serde_json::to_value(schemars::schema_for!(FinalizeArgs)).unwrap_or_default(),
+        ),
+        (
+            "channel_health",
+            serde_json::to_value(schemars::schema_for!(HealthArgs)).unwrap_or_default(),
+        ),
+        (
+            "ledger_report",
+            serde_json::to_value(schemars::schema_for!(LedgerArgs)).unwrap_or_default(),
+        ),
+    ];
+    if let Some(tools) = definitions.as_array_mut() {
+        for tool in tools {
+            if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                if let Some((_, schema)) = schemas.iter().find(|(tool_name, _)| *tool_name == name)
+                {
+                    tool["inputSchema"] = schema.clone();
+                }
+            }
+        }
+    }
+    definitions
 }

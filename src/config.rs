@@ -65,6 +65,8 @@ pub struct RuntimeConfig {
     pub graph_deadline_s: u64,
     pub validator_timeout_s: u64,
     pub finalize_timeout_s: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceptance_env_allowlist: Option<Vec<String>>,
     pub wait_interval_ms: u64,
     pub quality_repair_limit: u32,
     pub second_review: crate::domain::SecondReview,
@@ -95,6 +97,7 @@ impl Default for RuntimeConfig {
             graph_deadline_s: 4_500,
             validator_timeout_s: 180,
             finalize_timeout_s: 300,
+            acceptance_env_allowlist: None,
             wait_interval_ms: 500,
             quality_repair_limit: MAX_QUALITY_REPAIRS,
             second_review: defaults.second_review,
@@ -395,6 +398,11 @@ impl Config {
             ),
         ] {
             validate_timeout(field, seconds)?;
+        }
+        if let Some(names) = &runtime.acceptance_env_allowlist {
+            for name in names {
+                validate_env_name("runtime.acceptance_env_allowlist", name)?;
+            }
         }
         if runtime.wait_interval_ms == 0 {
             return Err(ValidationError::new("wait_interval_ms", "must be positive"));

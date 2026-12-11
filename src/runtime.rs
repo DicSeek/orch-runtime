@@ -14,11 +14,11 @@ use crate::{
     acceptance::RealAcceptanceRunner,
     config::{Config, ConfigError, ConfigurationOwner},
     executors::{RealHealthChecker, RealWorkerExecutor},
-    git::{self, GitError, GitFinalizeHandler},
+    git::{self, GitError, GitFinalizeHandler, ReconcileReport},
     mcp::{jsonrpc_error, McpServer},
     platform::{spawn_scheduler, PlatformError, SchedulerProcess, SingleInstanceGuard},
     scheduler::{AcceptanceRunner, Scheduler},
-    store::{Store, StoreError},
+    store::{RecoveryReport, Store, StoreError},
     submission,
 };
 
@@ -160,8 +160,18 @@ impl RuntimeClient {
                 Err(err) => return Err(err.into()),
             }
         }
+        let cancel = crate::platform::REQUEST_CANCEL
+            .try_with(Clone::clone)
+            .unwrap_or_default();
         let mut last_probe = Instant::now();
         loop {
+            if cancel.is_cancelled() {
+                self.store
+                    .lock()
+                    .expect("store lock")
+                    .cancel_mcp_request(&id)?;
+            }
+
             if let Some(response) = self
                 .store
                 .lock()
@@ -209,8 +219,9 @@ pub(crate) async fn run_scheduler(path: &Path, resident: bool) -> Result<(), Run
     let identities = submission::registered_repo_identities(&config).await;
     require_current_file(path, &owner)?;
     store.sync_repos_with_identities(&config, &identities, Some(&owner))?;
-    store.recover_on_startup(Utc::now())?;
-    git::reconcile_finalizations(&mut store, &config).await?;
+    let recovery = store.recover_on_startup(Utc::now())?;
+    let reconciliation = git::reconcile_finalizations(&mut store, &config).await?;
+    tracing::info!(?recovery, ?reconciliation, "startup recovery completed");
     store.prune_mcp_responses()?;
 
     let store = Arc::new(Mutex::new(store));
@@ -253,6 +264,26 @@ pub(crate) async fn run_scheduler(path: &Path, resident: bool) -> Result<(), Run
     Ok(())
 }
 
+/// Run crash recovery and verified worktree/finalization reconciliation without
+/// starting the worker scheduler. The database mutex and configuration binding
+/// are held for the whole operation so this is safe as a stopped-runtime
+/// maintenance action.
+pub(crate) async fn run_maintenance(
+    path: &Path,
+) -> Result<(RecoveryReport, ReconcileReport), RuntimeError> {
+    let (config, owner) = ConfigurationOwner::load(path)?;
+    let _guard = SingleInstanceGuard::acquire(&config.runtime.db_path)?;
+    let mut store = Store::open(&config.runtime.db_path)?;
+    store.validate_configuration(&config, &owner)?;
+    require_current_file(path, &owner)?;
+    let identities = submission::registered_repo_identities(&config).await;
+    store.sync_repos_with_identities(&config, &identities, Some(&owner))?;
+    let recovery = store.recover_on_startup(Utc::now())?;
+    let reconciliation = git::reconcile_finalizations(&mut store, &config).await?;
+    store.prune_mcp_responses()?;
+    Ok((recovery, reconciliation))
+}
+
 async fn run_scheduler_loop(
     scheduler: &Scheduler,
     shutdown: &CancellationToken,
@@ -288,27 +319,70 @@ async fn process_mcp_requests(
     fingerprint: &str,
     shutdown: &CancellationToken,
 ) -> Result<(), StoreError> {
-    let store = mcp.scheduler().store();
+    let mut running = std::collections::HashMap::<String, CancellationToken>::new();
+    let mut joins = tokio::task::JoinSet::<(String, Result<(), StoreError>)>::new();
     while !shutdown.is_cancelled() {
-        let request = store.lock().expect("store lock").next_mcp_request()?;
-        if let Some((id, request, accepted_fingerprint)) = request {
-            let response = if accepted_fingerprint.as_deref() == Some(fingerprint) {
-                mcp.handle_request(&request).await
-            } else {
-                request
-                    .get("id")
-                    .map(|id| jsonrpc_error(id.clone(), -32603, "configuration_mismatch"))
-            };
-            store
-                .lock()
-                .expect("store lock")
-                .complete_mcp_request(&id, response)?;
-        } else {
-            tokio::select! {
-                _ = shutdown.cancelled() => break,
-                _ = tokio::time::sleep(CONTROL_POLL) => {}
-            }
+        while let Some(result) = joins.try_join_next() {
+            let (id, result) = result
+                .map_err(|err| StoreError::InvalidQuery(format!("MCP handler failed: {err}")))?;
+            running.remove(&id);
+            result?;
         }
+        let batch = mcp
+            .scheduler()
+            .store()
+            .lock()
+            .expect("store lock")
+            .pending_mcp_batch()?;
+        for (id, request, accepted, canceled) in batch {
+            if let Some(token) = running.get(&id) {
+                if canceled {
+                    token.cancel();
+                }
+                continue;
+            }
+            if running.len() >= 128 {
+                continue;
+            }
+            let token = shutdown.child_token();
+            if canceled {
+                token.cancel();
+            }
+            running.insert(id.clone(), token.clone());
+            let server = mcp.clone();
+            let compatible = accepted.as_deref() == Some(fingerprint);
+            joins.spawn(async move {
+                let response = if !compatible {
+                    request
+                        .get("id")
+                        .map(|id| jsonrpc_error(id.clone(), -32603, "configuration_mismatch"))
+                } else if token.is_cancelled() {
+                    request
+                        .get("id")
+                        .map(|id| jsonrpc_error(id.clone(), -32800, "request canceled"))
+                } else {
+                    crate::platform::REQUEST_CANCEL
+                        .scope(token, server.handle_request(&request))
+                        .await
+                };
+                let result = server
+                    .scheduler()
+                    .store()
+                    .lock()
+                    .expect("store lock")
+                    .complete_mcp_request(&id, response);
+                (id, result)
+            });
+        }
+        tokio::select! {_=shutdown.cancelled()=>break,_=tokio::time::sleep(CONTROL_POLL)=>{}}
+    }
+    for token in running.values() {
+        token.cancel();
+    }
+    while let Some(result) = joins.join_next().await {
+        let (_, result) =
+            result.map_err(|err| StoreError::InvalidQuery(format!("MCP handler failed: {err}")))?;
+        result?;
     }
     Ok(())
 }

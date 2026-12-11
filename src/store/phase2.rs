@@ -548,6 +548,32 @@ impl Store {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn pending_mcp_batch(
+        &self,
+    ) -> Result<Vec<(String, Value, Option<String>, bool)>, StoreError> {
+        let mut stmt=self.conn.prepare("SELECT id,request_json,configuration_fingerprint,canceled FROM mcp_requests WHERE response_json IS NULL ORDER BY rowid LIMIT 128")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(id, raw, f, c)| Ok((id, serde_json::from_str(&raw)?, f, c)))
+            .collect()
+    }
+    pub(crate) fn cancel_mcp_request(&mut self, id: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE mcp_requests SET canceled=1 WHERE id=?1 AND response_json IS NULL",
+            [id],
+        )?;
+        Ok(())
+    }
     pub(crate) fn queue_mcp_request(&mut self, id: &str, req: &Value) -> Result<(), StoreError> {
         self.ensure_writable()?;
         let tx = self
@@ -560,22 +586,6 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
-    }
-
-    pub(crate) fn next_mcp_request(
-        &self,
-    ) -> Result<Option<(String, Value, Option<String>)>, StoreError> {
-        let row: Option<(String, String, Option<String>)> = self
-            .conn
-            .query_row(
-                "SELECT id, request_json, configuration_fingerprint FROM mcp_requests
-             WHERE response_json IS NULL ORDER BY rowid LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        row.map(|(id, json, fingerprint)| Ok((id, serde_json::from_str(&json)?, fingerprint)))
-            .transpose()
     }
 
     pub(crate) fn complete_mcp_request(

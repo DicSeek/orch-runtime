@@ -137,7 +137,7 @@ impl CodexExecutor {
                 "{}/codex_transcript_attempt_{}.log",
                 req.task.id, req.attempt_no
             );
-            let _ = publish_artifact(
+            if let Err(err) = publish_artifact(
                 &mut store,
                 &self.config.runtime.artifact_root,
                 &req.task.id,
@@ -146,7 +146,9 @@ impl CodexExecutor {
                 &rel_path,
                 None,
                 sanitized_log.as_bytes(),
-            );
+            ) {
+                tracing::error!(task_id = %req.task.id, error = %err, "failed to publish codex transcript");
+            }
         }
 
         if output.canceled || output.timeout_kind.is_some() {
@@ -168,6 +170,19 @@ impl CodexExecutor {
             return AttemptOutcome::TimedOut {
                 kind: output.timeout_kind,
                 session_id,
+                usage,
+            };
+        }
+
+        if output.stdout_truncated || output.stderr_truncated {
+            let (_, usage) = parser.partial();
+            return AttemptOutcome::ChannelFault {
+                failure_class: FailureClass::ExecutionError,
+                detail: format!(
+                    "codex output incomplete (stdout_truncated={}, stderr_truncated={})",
+                    output.stdout_truncated, output.stderr_truncated
+                ),
+                retry_after_s: None,
                 usage,
             };
         }

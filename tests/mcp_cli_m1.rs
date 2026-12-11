@@ -135,7 +135,6 @@ fn test_1_mcp_stdio_handshake_8_tools_and_ping() {
         writeln!(stdin, "{}", req).unwrap();
     }
     stdin.flush().unwrap();
-    drop(stdin);
 
     let mut responses = Vec::new();
     for _ in 0..3 {
@@ -146,11 +145,15 @@ fn test_1_mcp_stdio_handshake_8_tools_and_ping() {
         responses.push(val);
     }
 
+    drop(stdin);
     let status = child.wait().unwrap();
     assert!(
         status.success(),
         "orch serve should exit cleanly on stdin EOF"
     );
+
+    // Concurrent JSON-RPC responses are correlated by ID, independently of arrival order.
+    responses.sort_by_key(|response| response["id"].as_u64().unwrap());
 
     assert_eq!(responses[0]["id"], 1);
     assert!(responses[0]["result"]["capabilities"]["tools"].is_object());

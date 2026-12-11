@@ -385,6 +385,28 @@ async fn probe_loopback_health(port: u16, timeout: Duration) -> Result<(), Strin
     .map_err(|_| "loopback /health probe task panicked".to_owned())?
 }
 
+pub(crate) fn sanitize_diagnostic(text: &str, max_bytes: usize) -> String {
+    let mut sanitized = text.to_owned();
+    for (name, value) in env::vars() {
+        let name = name.to_ascii_uppercase();
+        if [
+            "TOKEN",
+            "SECRET",
+            "PASSWORD",
+            "CREDENTIAL",
+            "API_KEY",
+            "ENDPOINT",
+        ]
+        .iter()
+        .any(|part| name.contains(part))
+            && value.len() >= 4
+        {
+            sanitized = sanitized.replace(&value, "[REDACTED]");
+        }
+    }
+    truncate_utf8(&sanitized, max_bytes)
+}
+
 pub(crate) fn sanitize_and_bound(text: &str, config: &Config, max_bytes: usize) -> String {
     let mut sanitized = text.to_owned();
     for env_name in [

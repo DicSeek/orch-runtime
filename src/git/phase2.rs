@@ -36,7 +36,14 @@ pub(super) async fn git_output(
         spec.env
             .insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
     }
-    Ok(run_command_in_job(spec, GIT_TIMEOUT, CancellationToken::new()).await?)
+    let out = run_command_in_job(spec, GIT_TIMEOUT, CancellationToken::new()).await?;
+    if out.stdout_truncated || out.stderr_truncated {
+        return Err(GitError::CommandFailed {
+            args: args.join(" "),
+            detail: "git output incomplete: safety limit exceeded or collection failed".into(),
+        });
+    }
+    Ok(out)
 }
 
 pub(super) async fn run_git_exact(cwd: &Path, args: Vec<String>) -> Result<Vec<u8>, GitError> {
