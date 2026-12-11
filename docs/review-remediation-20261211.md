@@ -26,6 +26,8 @@ cargo build --release --locked
 
 所有普通及 ignored 测试通过。生产部署前已创建备份目录 `D:\orch-runtime\backups\review-20261211-140548`，包含可执行文件、配置和 SQLite 一致性备份；服务进程保持停止，便于完成替换和维护恢复。
 
+部署完成后 `D:\orch-runtime\p2\orch.exe` 的 SHA-256 为 `A23223BB53920B7E0CB1F22FA4EEB07DAB62E9FE78287AC53D2C09B5B228AC45`。停止态维护命令返回恢复和对账计数均为 0；数据库已迁移到 schema v8，现有 10 条历史 `cleanup_pending` 记录因目录身份证据不足而保留，未执行无证据删除。
+
 ## 兼容边界
 
 生产配置继续使用 provider `magpie`、model `agentrouter-2/gpt-6.2-sol`、reasoning `high`，不改变配置所有权指纹。数据库迁移是向前兼容的 schema v8；旧的 schema v4 审查副本 executable 不可直接覆盖生产 Phase 2 executable。
