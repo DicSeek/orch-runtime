@@ -1,3 +1,5 @@
+#[allow(dead_code, reason = "Stage B1 Step 2 adds the store callers")]
+pub(crate) mod failure_taxonomy;
 mod paths;
 
 use std::{

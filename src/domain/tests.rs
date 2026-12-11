@@ -1,4 +1,83 @@
+use super::failure_taxonomy::{classify_failure, sanitize_reason_summary};
 use super::*;
+
+#[test]
+fn failure_taxonomy_maps_known_causes() {
+    use ExecutionState::{InfraExhausted, NeedsBrain};
+    let needs_brain = [
+        ("change_scope_violation", "scope_violation"),
+        ("ambiguity", "ambiguity"),
+        ("second_review_changes_requested", "review_blocker"),
+        ("quality_repair_limit_exceeded", "check_fail_after_repair"),
+        ("approval_blocked", "permission_boundary"),
+        ("unknown_repo", "brief_invalid"),
+        ("worktree_create_failed", "other"),
+    ];
+    let infra_exhausted = [
+        ("wall_timeout", "timeout"),
+        ("disconnected", "disconnected"),
+        ("rate_limited_429", "rate_limited"),
+        ("circuit_open", "breaker_open"),
+        ("execution_error", "worker_crash"),
+        ("runtime_interrupted", "runtime_interrupted"),
+    ];
+    for (state, cases) in [
+        (NeedsBrain, needs_brain.as_slice()),
+        (InfraExhausted, &infra_exhausted),
+    ] {
+        for &(cause, code) in cases {
+            let classified = classify_failure(state, cause);
+            assert_eq!(classified, Some((code, cause.to_owned())), "{cause}");
+        }
+    }
+}
+
+#[test]
+fn failure_taxonomy_ignores_other_states() {
+    use ExecutionState::*;
+    for state in [
+        Queued, Running, Verifying, Reviewing, Ready, Failed, TimedOut, Canceled, Skipped,
+    ] {
+        assert_eq!(classify_failure(state, "timeout"), None, "{state:?}");
+    }
+}
+
+#[test]
+fn failure_taxonomy_replaces_unknown_causes() {
+    use ExecutionState::{InfraExhausted, NeedsBrain};
+    let classified = classify_failure(NeedsBrain, "approval_blocked: untrusted details");
+    assert_eq!(classified, Some(("other", "unclassified_failure".into())));
+    let classified = classify_failure(InfraExhausted, "wall_timeout: untrusted details");
+    let summary = "unclassified_infrastructure_failure";
+    assert_eq!(classified, Some(("worker_crash", summary.into())));
+}
+
+#[test]
+fn failure_taxonomy_sanitizes_summary() {
+    const KEY: &str = "ORCH_FAILURE_TAXONOMY_TEST_TOKEN";
+    const SECRET: &str = "taxonomy-test-token-value";
+    if std::env::var(KEY).as_deref() != Ok(SECRET) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "domain::tests::failure_taxonomy_sanitizes_summary",
+            ])
+            .env(KEY, SECRET)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+    let summary = format!("{SECRET}{}", "界".repeat(100));
+    assert_eq!(
+        sanitize_reason_summary(&summary),
+        format!("[REDACTED]{}", "界".repeat(63))
+    );
+}
 
 #[test]
 fn task_brief_denies_unknown_fields_and_validates_paths() {
