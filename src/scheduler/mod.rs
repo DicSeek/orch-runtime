@@ -1,6 +1,64 @@
 mod auto_merge;
 pub mod path_mutex;
 
+fn frozen_api_risk(
+    repo: Option<&std::path::Path>,
+    base: &str,
+    candidate: &str,
+    bin: Option<&std::path::Path>,
+) -> git::mergetx_risk::ApiRiskSignal {
+    use git::mergetx_risk::{classify, ApiRiskSignal, ChangedFile};
+    let collect = || -> Option<ApiRiskSignal> {
+        let repo = repo?;
+        let output = std::process::Command::new("git")
+            .current_dir(repo)
+            .args([
+                "diff",
+                "--name-status",
+                "-z",
+                "--find-renames",
+                base,
+                candidate,
+                "--",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        let mut paths = text.split_terminator('\0');
+        let mut files = Vec::new();
+        while let Some(status) = paths.next() {
+            let first = paths.next()?.to_owned();
+            let (path, old_path) = if status.starts_with(['R', 'C']) {
+                (paths.next()?.to_owned(), Some(first))
+            } else {
+                (first, None)
+            };
+            if path.ends_with(".rs") || old_path.as_deref().is_some_and(|p| p.ends_with(".rs")) {
+                files.push(ChangedFile {
+                    status: status.to_owned(),
+                    path,
+                    old_path,
+                });
+            }
+        }
+        if files.is_empty() {
+            return Some(ApiRiskSignal::Clear);
+        }
+        Some(classify(
+            repo,
+            &std::env::temp_dir(),
+            bin?,
+            base,
+            candidate,
+            &files,
+        ))
+    };
+    collect().unwrap_or(ApiRiskSignal::Unavailable)
+}
+
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     future::Future,
@@ -19,7 +77,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    acceptance::{evaluate_second_review_trigger, parse_review_verdict},
+    acceptance::{evaluate_second_review_trigger_with_api_risk, parse_review_verdict},
     artifacts::{publish_artifact, resolve_upstream_artifacts},
     config::Config,
     domain::{
@@ -1729,6 +1787,18 @@ impl Scheduler {
                             .second_review
                             .unwrap_or(self.config.runtime.second_review);
                         let changed_paths = self.acceptance_runner.last_changed_paths(&task.id);
+                        let mut api_risk = git::mergetx_risk::ApiRiskSignal::Clear;
+                        if policy == SecondReview::KeyOnly && self.manage_git_worktrees {
+                            let repo = worktree_path_opt.clone().or_else(|| repo_root_opt.clone());
+                            let base = task.base_oid.clone();
+                            let candidate = final_cand_oid.clone();
+                            let bin = self.config.runtime.mergetx_bin.clone();
+                            api_risk = tokio::task::spawn_blocking(move || {
+                                frozen_api_risk(repo.as_deref(), &base, &candidate, bin.as_deref())
+                            })
+                            .await
+                            .unwrap_or(git::mergetx_risk::ApiRiskSignal::Unavailable);
+                        }
                         let trigger = match policy {
                             SecondReview::Off => None,
                             SecondReview::Always => Some("always".to_owned()),
@@ -1744,7 +1814,12 @@ impl Scheduler {
                                         deleted: 0,
                                         net_lines: 0,
                                     });
-                                    evaluate_second_review_trigger(policy, &stats, &changed_paths)
+                                    evaluate_second_review_trigger_with_api_risk(
+                                        policy,
+                                        &stats,
+                                        &changed_paths,
+                                        api_risk,
+                                    )
                                 }
                             }
                         };
