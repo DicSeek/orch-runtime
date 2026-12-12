@@ -368,7 +368,16 @@ async fn test_1_key_only_second_review_boundaries_and_oid_binding() {
     assert!(scheduler.run_once().await.unwrap());
     let snap_c = store.lock().unwrap().get_task(&t_c).unwrap();
     assert_eq!(snap_c.execution_state, ExecutionState::NeedsBrain);
-    assert_eq!(snap_c.reason_code, "second_review_changes_requested");
+    assert_eq!(snap_c.reason_code, "review_blocker");
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .get_task_reason_summary(&t_c)
+            .unwrap()
+            .as_deref(),
+        Some("second_review_changes_requested")
+    );
     let collect_c = mcp
         .handle_request(&json!({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -398,7 +407,16 @@ async fn test_1_key_only_second_review_boundaries_and_oid_binding() {
     assert!(scheduler.run_once().await.unwrap());
     let snap_d = store.lock().unwrap().get_task(&t_d).unwrap();
     assert_eq!(snap_d.execution_state, ExecutionState::NeedsBrain);
-    assert_eq!(snap_d.reason_code, "second_review_oid_mismatch");
+    assert_eq!(snap_d.reason_code, "review_blocker");
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .get_task_reason_summary(&t_d)
+            .unwrap()
+            .as_deref(),
+        Some("second_review_oid_mismatch")
+    );
     let collect_d = mcp
         .handle_request(&json!({
             "jsonrpc": "2.0", "id": 4, "method": "tools/call",
@@ -1072,7 +1090,11 @@ async fn test_5_cancel_explicit_review_of_node_transitions_parent_to_needs_brain
     let s = store.lock().unwrap();
     let fix_snap = s.get_task(&fix_id).unwrap();
     assert_eq!(fix_snap.execution_state, ExecutionState::NeedsBrain);
-    assert_eq!(fix_snap.reason_code, "second_review_failed");
+    assert_eq!(fix_snap.reason_code, "review_blocker");
+    assert_eq!(
+        s.get_task_reason_summary(&fix_id).unwrap().as_deref(),
+        Some("second_review_failed")
+    );
     let graph = s.get_graph_record(&graph_id).unwrap();
     assert!(graph.execution_state.is_terminal());
     assert_eq!(graph.execution_state, ExecutionState::Canceled);
