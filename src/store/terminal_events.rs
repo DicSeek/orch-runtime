@@ -8,7 +8,9 @@ use std::{
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
-use crate::domain::{is_identifier, TaskBrief, WorkerUsage};
+use crate::domain::{
+    failure_taxonomy::sanitize_reason_summary, is_identifier, TaskBrief, WorkerUsage,
+};
 
 use super::{read_ledger_usage, StoreError};
 
@@ -120,11 +122,12 @@ impl EventWriter {
 }
 
 fn terminal_event(conn: &Connection, task_id: &str) -> Result<Value, StoreError> {
-    let (repo_id, brief_json, outcome): (String, String, String) = conn.query_row(
-        "SELECT repo_id, brief_json, execution_state FROM tasks WHERE id = ?1",
+    let task: (String, String, String, String, Option<String>) = conn.query_row(
+        "SELECT repo_id, brief_json, execution_state, reason_code, reason_summary FROM tasks WHERE id = ?1",
         params![task_id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     )?;
+    let (repo_id, brief_json, outcome, reason_code, reason_summary) = task;
     let brief: TaskBrief = serde_json::from_str(&brief_json)?;
     let attempt: Option<(String, Option<String>)> = conn
         .query_row(
@@ -166,7 +169,12 @@ fn terminal_event(conn: &Connection, task_id: &str) -> Result<Value, StoreError>
         is_identifier(id) && matches!(verdict.as_str(), "pass" | "fail" | "timeout" | "canceled")
     });
 
-    Ok(json!({
+    let reason_code = if is_identifier(&reason_code) {
+        reason_code
+    } else {
+        sanitize_reason_summary(&reason_code)
+    };
+    let mut event = json!({
         "task_id": task_id,
         "repo_id": repo_id,
         "kind": brief.kind,
@@ -180,8 +188,13 @@ fn terminal_event(conn: &Connection, task_id: &str) -> Result<Value, StoreError>
             "reasoning_tokens": usage.reasoning_tokens,
         },
         "outcome": outcome,
+        "reason_code": reason_code,
         "checks": checks,
-    }))
+    });
+    if let Some(summary) = reason_summary {
+        event["reason_summary"] = json!(sanitize_reason_summary(&summary));
+    }
+    Ok(event)
 }
 
 fn normalized_effort(effort: Option<&str>) -> Option<&str> {

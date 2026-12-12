@@ -170,6 +170,23 @@ fn cas_transition_rejects_stale_revision() {
             ..
         }
     ));
+
+    let reason = "worker detail: ".repeat(20);
+    let terminal = store
+        .transition_execution_state(
+            &running.id,
+            running.revision,
+            ExecutionState::NeedsBrain,
+            &reason,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(terminal.reason_code, reason);
+    let log = fs::read_to_string(db_path.with_file_name("events.jsonl")).unwrap();
+    let event: serde_json::Value = serde_json::from_str(&log).unwrap();
+    assert_eq!(event["reason_code"], &reason[..200]);
+    assert_eq!(event["reason_summary"], "unclassified_failure");
 }
 
 #[test]
@@ -400,6 +417,8 @@ fn recover_on_startup_handles_expired_interrupted_and_queued_tasks() {
         .collect();
     assert_eq!(canceled_events.len(), 1);
     assert_eq!(canceled_events[0]["outcome"], "canceled");
+    assert_eq!(canceled_events[0]["reason_code"], "user_canceled");
+    assert!(canceled_events[0].get("reason_summary").is_none());
     assert_eq!(
         store
             .get_task(&queued_task.receipt.id)
@@ -687,6 +706,57 @@ fn phase1_registration_must_match_before_first_owner_is_persisted() {
     assert_eq!(
         store.validate_configuration(&config, &owner).unwrap(),
         Some(true)
+    );
+}
+
+#[test]
+fn v8_migration_backfills_failure_summaries() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("orch.sqlite3");
+    let conn = Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        &[
+            MIGRATION_0001,
+            "PRAGMA foreign_keys = OFF;",
+            MIGRATION_0002,
+            MIGRATION_0003,
+            MIGRATION_0004,
+            MIGRATION_0005,
+            MIGRATION_0006,
+            MIGRATION_0007,
+            include_str!("../../migrations/0008_review_queries.sql"),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO schema_migrations VALUES (1, 'v1', ''), (2, 'v2', ''), (3, 'v3', ''),
+         (4, 'v4', ''), (5, 'v5', ''), (6, 'v6', ''), (7, 'v7', ''), (8, 'v8', '');
+         INSERT INTO repos (id, root, target_ref, policy_version, config_json, updated_at)
+         VALUES ('repo', 'repo', 'refs/heads/main', 1, '{}', '');
+         INSERT INTO graphs (id, repo_id, result_node_ids_json, execution_state, finalize_state, reason_code, created_at, updated_at)
+         VALUES ('g_old', 'repo', '[]', 'infra_exhausted', 'pending', 'node_infra_exhausted', '', '');
+         INSERT INTO tasks (id, repo_id, graph_id, brief_json, base_oid, execution_state, finalize_state, reason_code, created_at, updated_at)
+         VALUES ('t_old', 'repo', 'g_old', '{}', 'base', 'infra_exhausted', 'pending', 'wall_timeout', '', '');",
+    ).unwrap();
+    drop(conn);
+
+    let store = Store::open(&db_path).unwrap();
+    let version: u32 = store
+        .conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, 9);
+    assert_eq!(store.get_task("t_old").unwrap().reason_code, "wall_timeout");
+    assert_eq!(
+        store.get_task_reason_summary("t_old").unwrap().as_deref(),
+        Some("wall_timeout")
+    );
+    assert_eq!(
+        store.get_graph_reason_summary("g_old").unwrap().as_deref(),
+        Some("node_infra_exhausted")
     );
 }
 
