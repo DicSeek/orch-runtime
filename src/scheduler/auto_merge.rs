@@ -2,9 +2,14 @@ use super::Scheduler;
 use crate::{
     acceptance::validate_changed_scope,
     domain::{Acceptance, Access, ExecutionState, SecondReview},
-    git::{self, ChangedPath, INTEGRATION_REF},
+    git::{
+        self,
+        mergetx_risk::{ApiRiskSignal, ChangedFile},
+        ChangedPath, INTEGRATION_REF,
+    },
     store::{AutoMergeState, StoreError, TaskRecord},
 };
+use std::path::Path;
 
 impl Scheduler {
     pub(super) async fn settle_auto_merge(&self, id: &str) -> Result<(), StoreError> {
@@ -82,6 +87,26 @@ impl Scheduler {
         ) {
             return Ok(Some(reason));
         }
+        let risk_files: Vec<_> = diff
+            .changes
+            .iter()
+            .map(|change| ChangedFile {
+                status: if change.old_path.is_some() { "R" } else { "M" }.to_owned(),
+                path: change.path.clone(),
+                old_path: change.old_path.clone(),
+            })
+            .collect();
+        let api_signal = git::mergetx_risk::classify(
+            &repo.root,
+            &std::env::temp_dir(),
+            Path::new("mergetx"),
+            &task.base_oid,
+            candidate,
+            &risk_files,
+        );
+        if let Some(reason) = api_risk_reason(api_signal) {
+            return Ok(Some(reason));
+        }
         if validate_changed_scope(
             worktree.root_path.as_ref(),
             &diff.changes,
@@ -127,6 +152,15 @@ impl Scheduler {
         }
         store.record_task_acceptance(&task.id, Acceptance::Pass, Some(&diff.stats))?;
         Ok(None)
+    }
+}
+
+fn api_risk_reason(signal: ApiRiskSignal) -> Option<&'static str> {
+    match signal {
+        ApiRiskSignal::Clear => None,
+        ApiRiskSignal::PublicApiChanged
+        | ApiRiskSignal::ApiUnknown
+        | ApiRiskSignal::Unavailable => Some(signal.as_str()),
     }
 }
 
@@ -201,7 +235,24 @@ fn sensitive_path(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::ChangeKind;
+    use crate::git::{mergetx_risk::ApiRiskSignal, ChangeKind};
+
+    #[test]
+    fn api_risk_blocks_every_non_clear_signal() {
+        assert_eq!(api_risk_reason(ApiRiskSignal::Clear), None);
+        assert_eq!(
+            api_risk_reason(ApiRiskSignal::PublicApiChanged),
+            Some("public_api_changed")
+        );
+        assert_eq!(
+            api_risk_reason(ApiRiskSignal::ApiUnknown),
+            Some("api_unknown")
+        );
+        assert_eq!(
+            api_risk_reason(ApiRiskSignal::Unavailable),
+            Some("api_signal_unavailable")
+        );
+    }
 
     #[test]
     fn counts_total_churn_and_both_rename_endpoints() {
