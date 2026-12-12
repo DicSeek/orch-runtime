@@ -1874,13 +1874,21 @@ impl Scheduler {
         Duration::from_secs(seconds)
     }
 
-    fn worker_effort(&self, task: &TaskRecord, worker: Worker) -> Option<&str> {
+    fn worker_effort(&self, task: &TaskRecord, worker: Worker) -> Option<(&str, &'static str)> {
         (worker == Worker::Sol).then(|| {
-            self.config
+            let (effort, source) = self
+                .config
                 .workers
                 .sol
-                .resolve_effort(task.brief.effort, task.brief.kind.clone())
-                .0
+                .resolve_effort(task.brief.effort, task.brief.kind.clone());
+            (
+                effort,
+                match source {
+                    crate::config::EffortSource::Brief => "brief",
+                    crate::config::EffortSource::Kind => "kind",
+                    crate::config::EffortSource::Default => "default",
+                },
+            )
         })
     }
 

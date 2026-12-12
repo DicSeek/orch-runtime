@@ -129,24 +129,25 @@ fn terminal_event(conn: &Connection, task_id: &str) -> Result<Value, StoreError>
     )?;
     let (repo_id, brief_json, outcome, reason_code, reason_summary) = task;
     let brief: TaskBrief = serde_json::from_str(&brief_json)?;
-    let attempt: Option<(String, Option<String>)> = conn
+    let attempt: Option<(String, Option<String>, Option<String>)> = conn
         .query_row(
-            "SELECT worker, effort FROM attempts
+            "SELECT worker, effort, effort_source FROM attempts
              WHERE task_id = ?1 AND stage = 'execute' ORDER BY attempt_no DESC LIMIT 1",
             params![task_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let (worker, effort) = match attempt
+    let (worker, effort, effort_source) = match attempt
         .as_ref()
-        .map(|(worker, effort)| (worker.as_str(), effort))
+        .map(|(worker, effort, source)| (worker.as_str(), effort, source))
     {
-        Some(("sol", effort)) => (
+        Some(("sol", effort, source)) => (
             Some("sol"),
             normalized_effort(effort.as_deref()).or_else(|| brief.effort.map(|e| e.as_str())),
+            source.as_deref(),
         ),
-        Some(("hydrogen", _)) => (Some("hydrogen"), None),
-        _ => (None, None),
+        Some(("hydrogen", _, _)) => (Some("hydrogen"), None, None),
+        _ => (None, None, None),
     };
 
     let mut duration_ms = 0_u64;
@@ -180,6 +181,7 @@ fn terminal_event(conn: &Connection, task_id: &str) -> Result<Value, StoreError>
         "kind": brief.kind,
         "worker": worker,
         "effort": effort,
+        "effort_source": effort_source,
         "duration_ms": duration_ms,
         "usage": {
             "input_tokens": usage.input_tokens,
