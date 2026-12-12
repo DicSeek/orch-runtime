@@ -581,18 +581,44 @@ pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
         }
     }
 
+    fn into_verdict(parsed: JsonReview) -> Option<ParsedReviewVerdict> {
+        let verdict = normalize_verdict(parsed.verdict.as_deref()?)?;
+        Some(ParsedReviewVerdict {
+            verdict,
+            candidate_oid: parsed.candidate_oid,
+            blockers_clear: parsed
+                .blockers
+                .as_ref()
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(Vec::is_empty),
+        })
+    }
+
     let trimmed = summary.trim();
     if let Ok(parsed) = serde_json::from_str::<JsonReview>(trimmed) {
-        if let Some(v) = parsed.verdict.as_deref().and_then(normalize_verdict) {
-            return Some(ParsedReviewVerdict {
-                verdict: v,
-                candidate_oid: parsed.candidate_oid.map(|s| s.trim().to_owned()),
-                blockers_clear: parsed
-                    .blockers
-                    .as_ref()
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(Vec::is_empty),
-            });
+        if let Some(verdict) = into_verdict(parsed) {
+            return Some(verdict);
+        }
+    }
+
+    for line in trimmed.lines() {
+        let line = line.trim();
+        let line = line
+            .strip_prefix("```")
+            .map(|rest| {
+                let rest = rest.trim_start();
+                rest.strip_prefix("json").unwrap_or(rest)
+            })
+            .unwrap_or(line)
+            .trim()
+            .trim_end_matches("```")
+            .trim();
+        if line.starts_with('{') && line.ends_with('}') {
+            if let Ok(parsed) = serde_json::from_str::<JsonReview>(line) {
+                if let Some(verdict) = into_verdict(parsed) {
+                    return Some(verdict);
+                }
+            }
         }
     }
 
@@ -601,16 +627,8 @@ pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
         let sub = &search_slice[start..];
         if let Some(end) = sub.rfind('}') {
             if let Ok(parsed) = serde_json::from_str::<JsonReview>(&sub[..=end]) {
-                if let Some(v) = parsed.verdict.as_deref().and_then(normalize_verdict) {
-                    return Some(ParsedReviewVerdict {
-                        verdict: v,
-                        candidate_oid: parsed.candidate_oid.map(|s| s.trim().to_owned()),
-                        blockers_clear: parsed
-                            .blockers
-                            .as_ref()
-                            .and_then(serde_json::Value::as_array)
-                            .is_some_and(Vec::is_empty),
-                    });
+                if let Some(verdict) = into_verdict(parsed) {
+                    return Some(verdict);
                 }
             }
         }
@@ -651,6 +669,59 @@ pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_review_verdict_reads_labeled_json_summary() {
+        let summary = r#"JSON
+{"verdict":"pass","candidate_oid":"5b95495faa97445e241b81953ca78e467cda6041"}
+
+Review Findings (5b95495faa97445e241b81953ca78e467cda6041)
+BLOCKER: None. {later prose}
+"#;
+        let parsed = parse_review_verdict(summary).unwrap();
+        assert_eq!(parsed.verdict, "pass");
+        assert_eq!(
+            parsed.candidate_oid.as_deref(),
+            Some("5b95495faa97445e241b81953ca78e467cda6041")
+        );
+    }
+
+    #[test]
+    fn parse_review_verdict_reads_fenced_json() {
+        let parsed = parse_review_verdict(
+            "```json\n{\"verdict\":\"pass\",\"candidate_oid\":\"abc\",\"blockers\":[]}\n```",
+        )
+        .unwrap();
+        assert_eq!(parsed.verdict, "pass");
+        assert_eq!(parsed.candidate_oid.as_deref(), Some("abc"));
+        assert!(parsed.blockers_clear);
+    }
+
+    #[test]
+    fn parse_review_verdict_keeps_first_valid_json_line() {
+        let summary = concat!(
+            "{\"verdict\":\"pass\",\"candidate_oid\":\"first\"}\n",
+            "later text {\"verdict\":\"changes_requested\",\"candidate_oid\":\"decoy\"}"
+        );
+        let parsed = parse_review_verdict(summary).unwrap();
+        assert_eq!(parsed.verdict, "pass");
+        assert_eq!(parsed.candidate_oid.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn parse_review_verdict_keeps_plain_label_fallback() {
+        let parsed = parse_review_verdict("Verdict: pass\ncandidate_oid: plain").unwrap();
+        assert_eq!(parsed.verdict, "pass");
+        assert_eq!(parsed.candidate_oid.as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn parse_review_verdict_returns_none_without_verdict() {
+        assert_eq!(
+            parse_review_verdict("JSON\n{\"candidate_oid\":\"abc\"}"),
+            None
+        );
+    }
 
     #[test]
     fn second_review_trigger_respects_api_risk() {
