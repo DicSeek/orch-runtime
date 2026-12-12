@@ -12,7 +12,7 @@ use chrono::Local;
 
 use crate::{
     artifacts::publish_artifact,
-    config::Config,
+    config::{is_valid_effort_token, Config},
     domain::{Access, FailureClass},
     executors::{
         build_command_spec, resolve_executable, sanitize_and_bound, MAX_SANITIZED_ARTIFACT_BYTES,
@@ -241,8 +241,10 @@ pub fn build_codex_args(
         return Err((FailureClass::ConfigOrModelError, err.to_string()));
     }
 
-    let effort = sol.effort_for(req.task.brief.effort);
-    if !is_valid_cli_token(effort, 128) {
+    let effort = sol
+        .resolve_effort(req.task.brief.effort, req.task.brief.kind.clone())
+        .0;
+    if !is_valid_effort_token(effort) {
         return Err((
             FailureClass::ConfigOrModelError,
             "reasoning_effort contains invalid characters".to_owned(),

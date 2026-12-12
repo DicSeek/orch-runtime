@@ -37,6 +37,7 @@ wire_enum!(InteractionPolicy {
 });
 wire_enum!(SecondReview { KeyOnly = "key_only", Always = "always", Off = "off" });
 wire_enum!(Effort { Medium = "medium", High = "high", Xhigh = "xhigh" });
+pub type TaskKind = String;
 wire_enum!(AutoMerge { LowRisk = "low_risk" });
 wire_enum!(ExecutionState {
     Queued = "queued",

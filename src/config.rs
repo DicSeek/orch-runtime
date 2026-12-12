@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::domain::{
     is_identifier, validate_repo_pattern, validate_task_timeouts, validate_timeout, Effort,
-    TaskDefaults, ValidationError, MAX_QUALITY_REPAIRS, SCHEMA_VERSION,
+    TaskDefaults, TaskKind, ValidationError, MAX_QUALITY_REPAIRS, SCHEMA_VERSION,
 };
 
 pub const DEFAULT_SOL_PROVIDER: &str = "openai";
@@ -24,6 +24,22 @@ pub fn is_valid_sol_token(val: &str) -> bool {
         && val
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'/' | b'-'))
+}
+
+pub(crate) fn is_valid_effort_token(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 128
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortSource {
+    Brief,
+    Kind,
+    Default,
 }
 
 #[derive(Debug, Error)]
@@ -151,15 +167,24 @@ pub struct SolConfig {
     pub allowed_models: Vec<String>,
     #[serde(default = "default_reasoning_effort")]
     pub reasoning_effort: String,
+    #[serde(default)]
+    pub effort_by_kind: BTreeMap<TaskKind, String>,
     pub credential_env: String,
 }
 
 impl SolConfig {
-    pub fn effort_for(&self, effort: Option<Effort>) -> &str {
-        match effort {
-            Some(effort) => effort.as_str(),
-            None => &self.reasoning_effort,
+    pub fn resolve_effort(&self, explicit: Option<Effort>, kind: TaskKind) -> (&str, EffortSource) {
+        if let Some(effort) = explicit {
+            (effort.as_str(), EffortSource::Brief)
+        } else if let Some(effort) = self.effort_by_kind.get(&kind) {
+            (effort, EffortSource::Kind)
+        } else {
+            (&self.reasoning_effort, EffortSource::Default)
         }
+    }
+
+    pub fn effort_for(&self, effort: Option<Effort>) -> &str {
+        self.resolve_effort(effort, TaskKind::default()).0
     }
 
     pub fn validate_allowlist(&self) -> Result<(), ValidationError> {
@@ -454,13 +479,16 @@ impl Config {
             ));
         }
         sol.validate_allowlist()?;
-        if sol.reasoning_effort.trim().is_empty()
-            || sol.reasoning_effort.chars().any(char::is_control)
+        for (field, effort) in
+            std::iter::once(("workers.sol.reasoning_effort", &sol.reasoning_effort)).chain(
+                sol.effort_by_kind
+                    .values()
+                    .map(|effort| ("workers.sol.effort_by_kind", effort)),
+            )
         {
-            return Err(ValidationError::new(
-                "workers.sol.reasoning_effort",
-                "invalid reasoning effort",
-            ));
+            if !is_valid_effort_token(effort) {
+                return Err(ValidationError::new(field, "invalid reasoning effort"));
+            }
         }
         validate_path("workers.sol.codex_bin", &sol.codex_bin)?;
         if let Some(gemlatch_bin) = &hydrogen.gemlatch_bin {
@@ -559,3 +587,74 @@ fn detect_codex_bin() -> PathBuf {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+
+    fn config(fields: &str) -> Result<Config, ConfigError> {
+        Config::parse(&format!(
+            "schema_version = 1\n[workers.hydrogen]\ngateway_endpoint_env = 'ENDPOINT'\n\
+             [workers.sol]\nmodel = 'gpt-5-codex'\ncredential_env = 'CREDENTIAL'\n{fields}"
+        ))
+    }
+
+    #[test]
+    fn omitted_kind_efforts_preserve_defaults_and_strict_fields() {
+        let cfg = config("").unwrap();
+        assert!(cfg.workers.sol.effort_by_kind.is_empty());
+        assert_eq!(
+            cfg.workers.sol.resolve_effort(None, "fix".into()),
+            ("high", EffortSource::Default)
+        );
+        assert!(matches!(
+            config("unknown = 1"),
+            Err(ConfigError::Toml { .. })
+        ));
+    }
+
+    #[test]
+    fn effort_resolution_prioritizes_brief_then_kind_then_default() {
+        let cfg = config("reasoning_effort = 'medium'\neffort_by_kind = { fix = 'high' }").unwrap();
+        let sol = &cfg.workers.sol;
+        assert_eq!(
+            sol.resolve_effort(Some(Effort::Xhigh), "fix".into()),
+            ("xhigh", EffortSource::Brief)
+        );
+        assert_eq!(
+            sol.resolve_effort(None, "fix".into()),
+            ("high", EffortSource::Kind)
+        );
+        assert_eq!(
+            sol.resolve_effort(None, "review".into()),
+            ("medium", EffortSource::Default)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_default_and_kind_effort_tokens() {
+        for token in [
+            "",
+            " ",
+            "bad token",
+            "high;exec",
+            "high\\n",
+            "high/low",
+            &"x".repeat(129),
+        ] {
+            for (field, value) in [
+                ("reasoning_effort", format!("\"{token}\"")),
+                (
+                    "effort_by_kind",
+                    format!("{{ fix = 'high', review = \"{token}\" }}"),
+                ),
+            ] {
+                let Err(ConfigError::Validation(err)) = config(&format!("{field} = {value}"))
+                else {
+                    panic!("expected validation failure for {field}: {token:?}");
+                };
+                assert_eq!(err.field, format!("workers.sol.{field}"));
+            }
+        }
+    }
+}
