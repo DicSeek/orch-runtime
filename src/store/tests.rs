@@ -752,7 +752,7 @@ fn v8_migration_backfills_failure_summaries() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     assert_eq!(store.get_task("t_old").unwrap().reason_code, "timeout");
     assert_eq!(
         store.get_task_reason_summary("t_old").unwrap().as_deref(),
@@ -771,6 +771,114 @@ fn v8_migration_backfills_failure_summaries() {
         )
         .unwrap();
     assert_eq!(graph_reason, "worker_crash");
+}
+
+#[test]
+fn v9_migration_adds_effort_source() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("v9.sqlite3");
+    let conn = Connection::open(&db_path).unwrap();
+    for (index, sql) in [
+        MIGRATION_0001,
+        MIGRATION_0002,
+        MIGRATION_0003,
+        MIGRATION_0004,
+        MIGRATION_0005,
+        MIGRATION_0006,
+        MIGRATION_0007,
+        include_str!("../../migrations/0008_review_queries.sql"),
+        include_str!("../../migrations/0009_failure_taxonomy.sql"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations VALUES (?1, 'fixture', '')",
+            params![index + 1],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let store = Store::open(&db_path).unwrap();
+    let version: i64 = store
+        .conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let has_column: bool = store.conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('attempts') WHERE name = 'effort_source')",
+        [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(version, 10);
+    assert!(has_column);
+}
+
+#[tokio::test]
+async fn effort_sources_reach_terminal_events_and_receipts() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("orch.sqlite3")).unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.workers
+        .sol
+        .effort_by_kind
+        .insert("fix".into(), "high".into());
+    store.sync_repos(&cfg).unwrap();
+    for source in ["brief", "kind", "default"] {
+        let mut brief = sample_brief("orch-pilot", "effort source");
+        brief.effort = (source == "brief").then_some(crate::domain::Effort::Xhigh);
+        if source == "default" {
+            brief.kind = "review".into();
+        }
+        let id = store
+            .enqueue_task_idempotent("dispatch", source, &brief, "base", TaskDefaults::default())
+            .unwrap()
+            .receipt
+            .id;
+        let (effort, resolved_source) = cfg.workers.sol.resolve_effort(brief.effort, brief.kind);
+        let source_token = serde_json::to_value(resolved_source).unwrap();
+        let attempt = store
+            .record_worker_attempt(
+                &id,
+                1,
+                "execute",
+                "sol",
+                Some((effort, source_token.as_str().unwrap())),
+                Utc::now(),
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .finish_attempt(&attempt, "success", None, None, None)
+            .unwrap();
+        store
+            .transition_execution_state(
+                &id,
+                0,
+                ExecutionState::Canceled,
+                "user_canceled",
+                None,
+                None,
+            )
+            .unwrap();
+        let locked = std::sync::Mutex::new(store);
+        let receipt = crate::receipt::collect(&locked, &id, None, false)
+            .await
+            .unwrap();
+        assert!(receipt.json.len() < RECEIPT_MAX_BYTES);
+        let receipt: serde_json::Value = serde_json::from_str(&receipt.json).unwrap();
+        assert_eq!(receipt["effort_source"], source);
+        store = locked.into_inner().unwrap();
+    }
+    let log = fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+    for (line, source) in log.lines().zip(["brief", "kind", "default"]) {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event["effort_source"], source);
+    }
+    assert_eq!(log.lines().count(), 3);
 }
 
 #[test]

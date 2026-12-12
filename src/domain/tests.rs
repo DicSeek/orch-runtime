@@ -262,6 +262,7 @@ fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
             ..MergeReceipt::default()
         },
         worker: Some(Worker::Sol),
+        effort_source: Some("kind".to_owned()),
         quality_repairs: Some(2),
         checks,
         diff: Some(DiffSummary {
@@ -292,6 +293,11 @@ fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
     assert_eq!(parsed.decision_token.as_deref(), Some("dec_01"));
     assert_eq!(parsed.merge, receipt.merge);
     assert_eq!(parsed.execution_state, ExecutionState::NeedsBrain);
+    let mut oversized = receipt.clone();
+    oversized.effort_source = Some("x".repeat(RECEIPT_MAX_BYTES));
+    let bounded = oversized.to_bounded_json(RECEIPT_MAX_BYTES).unwrap();
+    assert!(bounded.len() <= RECEIPT_MAX_BYTES);
+    assert!(!bounded.contains("\"effort_source\""));
 }
 
 #[test]

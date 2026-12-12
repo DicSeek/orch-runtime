@@ -287,6 +287,7 @@ async fn collect_task(
         decision_token: Some(token),
         merge,
         worker: store.latest_attempt_worker(&task.id).ok().flatten(),
+        effort_source: store.latest_attempt_effort_source(&task.id)?,
         quality_repairs: Some(task.quality_repairs),
         checks: store.list_check_runs(&task.id).unwrap_or_default(),
         diff,

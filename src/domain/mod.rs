@@ -491,6 +491,8 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<Worker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_repairs: Option<u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checks: BTreeMap<String, String>,
@@ -567,6 +569,7 @@ impl Receipt {
             decision_token: self.decision_token.clone(),
             merge: self.merge.clone(),
             worker: None,
+            effort_source: None,
             quality_repairs: None,
             checks: BTreeMap::new(),
             diff: None,
@@ -591,6 +594,10 @@ impl Receipt {
         receipt.worker = self.worker;
         if !update_if_fits(&receipt, &mut json, max_bytes)? {
             receipt.worker = None;
+        }
+        receipt.effort_source = self.effort_source.clone();
+        if !update_if_fits(&receipt, &mut json, max_bytes)? {
+            receipt.effort_source = None;
         }
         receipt.quality_repairs = self.quality_repairs;
         if !update_if_fits(&receipt, &mut json, max_bytes)? {

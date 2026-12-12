@@ -45,6 +45,7 @@ const MIGRATION_0004: &str = include_str!("../../migrations/0004_phase1_executio
 const MIGRATION_0005: &str = include_str!("../../migrations/0005_validation_events.sql");
 const MIGRATION_0006: &str = include_str!("../../migrations/0006_phase2.sql");
 const MIGRATION_0007: &str = include_str!("../../migrations/0007_configuration_owner.sql");
+const MIGRATION_0010: &str = include_str!("../../migrations/0010_effort_by_kind.sql");
 pub(crate) use phase2::AutoMergeState;
 pub(crate) use phase2::GRAPH_AUTO_MERGE_BLOCK;
 
@@ -52,7 +53,7 @@ pub(crate) use phase2::GRAPH_AUTO_MERGE_BLOCK;
 pub enum StoreError {
     #[error("invalid query: {0}")]
     InvalidQuery(String),
-    #[error("database schema version {0} is newer than supported version 9")]
+    #[error("database schema version {0} is newer than supported version 10")]
     FutureSchema(i64),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
@@ -779,6 +780,7 @@ impl Store {
             decision_token: None,
             merge: Default::default(),
             worker: None,
+            effort_source: None,
             quality_repairs: None,
             checks: BTreeMap::new(),
             diff: None,
@@ -1089,15 +1091,15 @@ impl Store {
         attempt_no: u32,
         stage: &str,
         worker: &str,
-        effort: Option<&str>,
+        effort: Option<(&str, &str)>,
         deadline_at: DateTime<Utc>,
     ) -> Result<Option<String>, StoreError> {
         self.ensure_writable()?;
         let attempt_id = format!("att_{}", Uuid::new_v4().simple());
         let now_str = format_utc(Utc::now());
         let inserted = self.conn.execute(
-            "INSERT INTO attempts (id, task_id, attempt_no, stage, worker, deadline_at, status, started_at, effort)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8
+            "INSERT INTO attempts (id, task_id, attempt_no, stage, worker, deadline_at, status, started_at, effort, effort_source)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9
              FROM tasks WHERE id = ?2 AND execution_state IN ('queued', 'running', 'verifying', 'reviewing')",
             params![
                 attempt_id,
@@ -1107,7 +1109,8 @@ impl Store {
                 worker,
                 format_utc(deadline_at),
                 now_str,
-                effort,
+                effort.map(|(value, _)| value),
+                effort.filter(|_| worker == "sol").map(|(_, source)| source),
             ],
         )?;
         Ok((inserted == 1).then_some(attempt_id))
@@ -2341,6 +2344,16 @@ impl Store {
             })
         })
         .transpose()
+    }
+
+    pub(crate) fn latest_attempt_effort_source(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self.conn.query_row(
+            "SELECT CASE WHEN worker = 'sol' THEN effort_source END FROM attempts WHERE task_id = ?1 AND stage = 'execute' ORDER BY attempt_no DESC LIMIT 1",
+            params![task_id], |r| r.get(0),
+        ).optional()?.flatten())
     }
 
     pub fn record_task_acceptance(
@@ -5202,7 +5215,7 @@ fn check_schema_version(conn: &Connection) -> Result<(), StoreError> {
             [],
             |r| r.get(0),
         )?;
-        if version > 9 {
+        if version > 10 {
             return Err(StoreError::FutureSchema(version));
         }
     }
@@ -5258,6 +5271,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
                 "0009_failure_taxonomy",
                 include_str!("../../migrations/0009_failure_taxonomy.sql"),
             ),
+            (10, "0010_effort_by_kind", MIGRATION_0010),
         ] {
             let applied: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?1)",
