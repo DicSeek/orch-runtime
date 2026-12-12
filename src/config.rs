@@ -89,6 +89,8 @@ pub struct RuntimeConfig {
     pub interaction_policy: crate::domain::InteractionPolicy,
     pub sol_max_parallel: u32,
     pub path_conflict_policy: PathConflictPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mergetx_bin: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -120,6 +122,7 @@ impl Default for RuntimeConfig {
             interaction_policy: defaults.interaction_policy,
             sol_max_parallel: 5,
             path_conflict_policy: PathConflictPolicy::Serialize,
+            mergetx_bin: Some(detect_mergetx_bin()),
         }
     }
 }
@@ -325,6 +328,11 @@ impl Config {
             }
             if let Some(path) = &mut config.workers.hydrogen.gemlatch_bin {
                 *path = base.join(&*path);
+            }
+            if let Some(path) = &mut config.runtime.mergetx_bin {
+                if path.components().count() > 1 {
+                    *path = base.join(&*path);
+                }
             }
             let codex_bin = &mut config.workers.sol.codex_bin;
             if codex_bin.components().count() > 1 {
@@ -583,6 +591,24 @@ fn detect_codex_bin() -> PathBuf {
         }
     }
     appdata_shim.unwrap_or_else(|| PathBuf::from("codex.cmd"))
+}
+
+fn detect_mergetx_bin() -> PathBuf {
+    let local = PathBuf::from(".cargo").join("bin").join("mergetx.exe");
+    if local.is_file() {
+        return local;
+    }
+    if let Some(search_path) = env::var_os("PATH") {
+        for dir in env::split_paths(&search_path).filter(|dir| dir.is_absolute()) {
+            for executable in ["mergetx", "mergetx.exe"] {
+                let path = dir.join(executable);
+                if path.is_file() {
+                    return path;
+                }
+            }
+        }
+    }
+    PathBuf::from("mergetx")
 }
 
 #[cfg(test)]

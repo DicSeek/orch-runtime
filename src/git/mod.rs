@@ -2118,4 +2118,6 @@ async fn reconcile_task_cleanup(
     }
     Ok(state)
 }
+#[allow(dead_code, reason = "wired in Stage B3 Part 2")]
+pub(crate) mod mergetx_risk;
 mod phase2;
