@@ -741,6 +741,10 @@ fn v8_migration_backfills_failure_summaries() {
     ).unwrap();
     drop(conn);
 
+    let readonly = Store::open_readonly(&db_path).unwrap();
+    assert!(readonly.get_task_reason_summary("t_old").unwrap().is_none());
+    drop(readonly);
+
     let store = Store::open(&db_path).unwrap();
     let version: u32 = store
         .conn
@@ -934,6 +938,12 @@ fn ledger_report_aggregates_and_preserves_none_for_missing_usage() {
     assert_eq!(report.total_entries, 2);
     assert_eq!(report.usage_coverage_ratio, Some(0.5));
     assert_eq!(report.failure_classes.get("timeout"), Some(&1));
+    let json = serde_json::to_value(&report).unwrap();
+    assert!(json.get("reason_codes").is_none());
+    assert_eq!(
+        serde_json::from_value::<LedgerReport>(json).unwrap(),
+        report
+    );
 
     let sol = report.by_channel.get("sol").unwrap();
     assert_eq!(sol.succeeded, 1);
@@ -946,4 +956,93 @@ fn ledger_report_aggregates_and_preserves_none_for_missing_usage() {
     assert_eq!(hydro.total_input_tokens, None);
     assert_eq!(hydro.total_output_tokens, None);
     assert_eq!(hydro.total_cost_usd, None);
+}
+
+#[tokio::test]
+async fn ledger_and_status_report_task_failure_reasons() {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{json, Value};
+
+    use crate::{cli::status_output, mcp::McpServer, scheduler::Scheduler};
+
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("orch.sqlite3");
+    let mut store = Store::open(&db).unwrap();
+    let cfg = test_config(dir.path());
+    store.sync_repos(&cfg).unwrap();
+    let now = Utc::now();
+    let brief = serde_json::to_string(&sample_brief("orch-pilot", "test reasons")).unwrap();
+    store.conn.execute(
+        "INSERT INTO tasks (id, repo_id, brief_json, base_oid, execution_state, finalize_state,
+                            reason_code, reason_summary, created_at, updated_at) VALUES
+         ('t_brain', 'orch-pilot', ?1, 'base', 'needs_brain', 'pending', 'diff_scope', 'diff_scope', ?2, ?2),
+         ('t_scope', 'orch-pilot', ?1, 'base', 'needs_brain', 'pending', 'change_scope_violation', NULL, ?2, ?2),
+         ('t_infra', 'orch-pilot', ?1, 'base', 'infra_exhausted', 'pending', 'wall_timeout', 'wall_timeout', ?2, ?2),
+         ('t_ready', 'orch-pilot', ?1, 'base', 'ready', 'pending', 'checks_passed', '', ?2, ?2)",
+        params![brief, format_utc(now)],
+    ).unwrap();
+    store.conn.execute(
+        "INSERT INTO graphs (id, repo_id, result_node_ids_json, execution_state, finalize_state,
+                             reason_code, reason_summary, created_at, updated_at) VALUES
+         ('g_infra', 'orch-pilot', '[]', 'infra_exhausted', 'pending', 'node_infra_exhausted', 'node_infra_exhausted', ?1, ?1)",
+        [format_utc(now)],
+    ).unwrap();
+    store.conn.execute(
+        "INSERT INTO ledger_entries (object_type, object_id, repo_id, occurred_at, channel, stage, outcome, duration_ms) VALUES
+         ('task', 't_brain', 'orch-pilot', ?1, 'sol', 'execute', 'success', 0),
+         ('task', 't_brain', 'orch-pilot', ?1, 'sol', 'execute', 'success', 0)",
+        [format_utc(now)],
+    ).unwrap();
+
+    let (from, to) = (now - Duration::minutes(1), now + Duration::minutes(1));
+    let report = json!(store.ledger_report(from, to).unwrap());
+    assert_eq!(
+        report["reason_codes"],
+        json!({"scope_violation": 2, "timeout": 1})
+    );
+    assert_eq!(
+        report["execution_outcomes"],
+        json!({"needs_brain": 2, "infra_exhausted": 1, "ready": 1})
+    );
+    let filtered = store
+        .ledger_report_filtered(from, to, Some("orch-pilot"), Some("sol"), None, 1)
+        .unwrap();
+    assert_eq!(json!(filtered.reason_codes), json!({"scope_violation": 1}));
+
+    let cli = Store::open_readonly(&db).unwrap();
+    let mcp = McpServer::new(Arc::new(Scheduler::with_mocks(
+        Arc::new(Mutex::new(store)),
+        cfg,
+    )));
+    for (id, summary) in [
+        ("t_brain", Some("diff_scope")),
+        ("t_infra", Some("wall_timeout")),
+        ("t_ready", None),
+        ("g_infra", Some("node_infra_exhausted")),
+    ] {
+        let cli_json: Value =
+            serde_json::from_str(&status_output(&cli, id, true).unwrap()).unwrap();
+        let cli_text = status_output(&cli, id, false).unwrap();
+        let response = mcp
+            .handle_request(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "task_status", "arguments": {"id": id}}
+            }))
+            .await
+            .unwrap();
+        let result = &response["result"];
+        assert_eq!(result["isError"], false);
+        let mcp_json: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        let expected = summary.map(|summary| json!(summary));
+        assert_eq!(cli_json.get("reason_summary"), expected.as_ref());
+        assert_eq!(mcp_json.get("reason_summary"), expected.as_ref());
+        assert_eq!(
+            cli_text
+                .split_once(" reason_summary=")
+                .map(|(_, value)| value),
+            summary
+        );
+    }
 }

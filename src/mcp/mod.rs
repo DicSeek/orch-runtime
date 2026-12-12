@@ -17,7 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     domain::{
-        CleanupAction, ExecutionState, FinalizeAction, FinalizeState, GraphSpec, TaskBrief, Worker,
+        failure_taxonomy::sanitize_reason_summary, CleanupAction, ExecutionState, FinalizeAction,
+        FinalizeState, GraphSpec, TaskBrief, Worker,
     },
     receipt::{auto_merge_pending, CollectError},
     scheduler::Scheduler,
@@ -474,10 +475,10 @@ impl McpServer {
                 Err(StoreError::InvalidQuery(msg)) => return tool_err("invalid_arguments", &msg),
                 Err(err) => return tool_err("store_error", &err.to_string()),
             };
-        match store.get_task_record(&parsed.id) {
+        let (mut status, summary) = match store.get_task_record(&parsed.id) {
             Ok(task) => {
                 let elapsed_ms = (Utc::now() - task.created_at).num_milliseconds().max(0) as u64;
-                tool_ok_json(json!({
+                let status = json!({
                     "id": task.id,
                     "execution_state": task.execution_state,
                     "finalize_state": task.finalize_state,
@@ -487,7 +488,8 @@ impl McpServer {
                     "cleanup_state": task.cleanup_state,
                     "quality_repairs": task.quality_repairs,
                     "elapsed_ms": elapsed_ms
-                }))
+                });
+                (status, store.get_task_reason_summary(&task.id))
             }
             Err(StoreError::NotFound { .. }) => match store.get_graph_record(&parsed.id) {
                 Ok(graph) => {
@@ -507,7 +509,7 @@ impl McpServer {
                             })
                         })
                         .collect();
-                    tool_ok_json(json!({
+                    let status = json!({
                         "id": graph.id,
                         "graph_id": graph.id,
                         "execution_state": graph.execution_state,
@@ -518,15 +520,24 @@ impl McpServer {
                         "events": events, "next_cursor": next_cursor, "has_more": has_more,
                         "elapsed_ms": elapsed_ms,
                         "nodes": nodes
-                    }))
+                    });
+                    (status, store.get_graph_reason_summary(&graph.id))
                 }
                 Err(StoreError::NotFound { .. }) => {
-                    tool_err("not_found", "task or graph not found")
+                    return tool_err("not_found", "task or graph not found");
                 }
-                Err(err) => tool_err("store_error", &err.to_string()),
+                Err(err) => return tool_err("store_error", &err.to_string()),
             },
-            Err(err) => tool_err("store_error", &err.to_string()),
+            Err(err) => return tool_err("store_error", &err.to_string()),
+        };
+        match summary {
+            Ok(Some(summary)) if !summary.is_empty() => {
+                status["reason_summary"] = json!(sanitize_reason_summary(&summary));
+            }
+            Ok(_) => {}
+            Err(err) => return tool_err("store_error", &err.to_string()),
         }
+        tool_ok_json(status)
     }
 
     async fn tool_task_collect(&self, args: Value) -> Value {
