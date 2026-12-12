@@ -508,6 +508,19 @@ pub fn evaluate_second_review_trigger(
     }
 }
 
+pub(crate) fn evaluate_second_review_trigger_with_api_risk(
+    policy: SecondReview,
+    diff_stats: &DiffSummary,
+    changed_paths: &[String],
+    api_risk: crate::git::mergetx_risk::ApiRiskSignal,
+) -> Option<String> {
+    evaluate_second_review_trigger(policy, diff_stats, changed_paths).or_else(|| {
+        (policy == SecondReview::KeyOnly
+            && api_risk != crate::git::mergetx_risk::ApiRiskSignal::Clear)
+            .then(|| api_risk.as_str().to_owned())
+    })
+}
+
 fn matched_high_risk_path(changed_paths: &[String]) -> Option<String> {
     const RULES: [(&str, &[&str]); 7] = [
         ("high_risk_security", &["security"]),
@@ -638,6 +651,36 @@ pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn second_review_trigger_respects_api_risk() {
+        use crate::git::mergetx_risk::ApiRiskSignal;
+        let stats = DiffSummary {
+            files: 1,
+            added: 1,
+            deleted: 0,
+            net_lines: 1,
+        };
+        for signal in [
+            ApiRiskSignal::Clear,
+            ApiRiskSignal::PublicApiChanged,
+            ApiRiskSignal::ApiUnknown,
+            ApiRiskSignal::Unavailable,
+        ] {
+            let expected = (signal != ApiRiskSignal::Clear).then(|| signal.as_str().to_owned());
+            let trigger = |policy| {
+                evaluate_second_review_trigger_with_api_risk(
+                    policy,
+                    &stats,
+                    &["src/utils.rs".to_owned()],
+                    signal,
+                )
+            };
+            assert_eq!(trigger(SecondReview::KeyOnly), expected);
+            assert_eq!(trigger(SecondReview::Off), None);
+            assert_eq!(trigger(SecondReview::Always), Some("always".to_owned()));
+        }
+    }
 
     #[test]
     fn second_review_trigger_respects_file_net_line_and_high_risk_boundaries() {
