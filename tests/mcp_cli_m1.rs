@@ -487,7 +487,16 @@ async fn test_3_quality_repair_loop_passes_on_3rd_attempt_and_needs_brain_after_
         .unwrap();
     assert_eq!(snap2.execution_state, ExecutionState::NeedsBrain);
     assert_eq!(snap2.quality_repairs, 2);
-    assert_eq!(snap2.reason_code, "quality_repair_limit_exceeded");
+    assert_eq!(snap2.reason_code, "check_fail_after_repair");
+    assert_eq!(
+        store_arc
+            .lock()
+            .unwrap()
+            .get_task_reason_summary(&enq2.receipt.id)
+            .unwrap()
+            .as_deref(),
+        Some("quality_repair_limit_exceeded")
+    );
 }
 
 #[tokio::test]
@@ -544,7 +553,22 @@ async fn write_faults_stay_on_sol_and_preserve_permission_blockers() {
             ExecutionState::InfraExhausted
         };
         assert_eq!(snap.execution_state, expected_state);
-        assert_eq!(snap.reason_code, failure_class.as_str());
+        let expected_reason = match failure_class {
+            FailureClass::ApprovalBlocked => "permission_boundary",
+            FailureClass::Timeout => "timeout",
+            FailureClass::Disconnected => "disconnected",
+            FailureClass::RateLimited429 => "rate_limited",
+            FailureClass::ExecutionError | FailureClass::PaymentRequired402 => "worker_crash",
+            _ => unreachable!(),
+        };
+        assert_eq!(snap.reason_code, expected_reason);
+        assert_eq!(
+            store
+                .get_task_reason_summary(&enq.receipt.id)
+                .unwrap()
+                .as_deref(),
+            Some(failure_class.as_str())
+        );
         let report = store
             .ledger_report(
                 Utc::now() - TimeDelta::minutes(5),
@@ -584,12 +608,7 @@ async fn sol_wall_timeout_resume_at_task_deadline_is_infra_exhausted() {
 
     // Scale the default 900s/1500s budgets down to 9s/15s and advance the clock without sleeping.
     for (deadline_s, budgets, expected_state, expected_reason) in [
-        (
-            15,
-            &[9, 6][..],
-            ExecutionState::InfraExhausted,
-            "wall_timeout",
-        ),
+        (15, &[9, 6][..], ExecutionState::InfraExhausted, "timeout"),
         (
             6,
             &[6][..],
@@ -661,6 +680,17 @@ async fn sol_wall_timeout_resume_at_task_deadline_is_infra_exhausted() {
         let task = store.lock().unwrap().get_task(&task_id).unwrap();
         assert_eq!(task.execution_state, expected_state);
         assert_eq!(task.reason_code, expected_reason);
+        if expected_state == ExecutionState::InfraExhausted {
+            assert_eq!(
+                store
+                    .lock()
+                    .unwrap()
+                    .get_task_reason_summary(&task_id)
+                    .unwrap()
+                    .as_deref(),
+                Some("wall_timeout")
+            );
+        }
     }
 }
 

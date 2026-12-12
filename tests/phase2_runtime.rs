@@ -371,14 +371,14 @@ fn wait_for_store_ready(db: &Path) -> Store {
     ready_store.expect("store became ready")
 }
 
-fn with_child_console<T>(child: &Child, action: impl FnOnce() -> T) -> T {
+fn with_child_console<T>(child_id: u32, action: impl FnOnce() -> T) -> T {
     use windows_sys::Win32::System::Console::{AttachConsole, FreeConsole, ATTACH_PARENT_PROCESS};
 
     unsafe {
         let restore_parent = FreeConsole() != 0;
         let attach_started = Instant::now();
         let attached = loop {
-            if AttachConsole(child.id()) != 0 {
+            if AttachConsole(child_id) != 0 {
                 break true;
             }
             if attach_started.elapsed() >= Duration::from_secs(5) {
@@ -412,7 +412,7 @@ fn hide_child_console(child: &Child) {
         UI::WindowsAndMessaging::{ShowWindow, SW_HIDE},
     };
 
-    with_child_console(child, || unsafe {
+    with_child_console(child.id(), || unsafe {
         let console = GetConsoleWindow();
         if !console.is_null() {
             let _ = ShowWindow(console, SW_HIDE);
@@ -458,20 +458,27 @@ fn resident_scheduler_stays_online_until_ctrl_c_and_default_idles_out() {
         }
     }
 
-    fn send_ctrl_c(child: &Child) {
+    fn send_ctrl_c(child: &mut Child) -> std::process::ExitStatus {
         unsafe {
-            assert_ne!(
-                SetConsoleCtrlHandler(None, 1),
-                0,
-                "ignore Ctrl+C in the test process while signaling the isolated scheduler console"
-            );
-            let sent = with_child_console(child, || GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) != 0);
-            let restored_handler = SetConsoleCtrlHandler(None, 0) != 0;
-            assert!(sent, "failed to send Ctrl+C to scheduler console");
-            assert!(
-                restored_handler,
-                "failed to restore the test Ctrl+C handler"
-            );
+            with_child_console(child.id(), || {
+                assert_ne!(
+                    SetConsoleCtrlHandler(None, 1),
+                    0,
+                    "ignore Ctrl+C after attaching to the isolated scheduler console"
+                );
+                assert_ne!(
+                    GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0),
+                    0,
+                    "failed to send Ctrl+C to scheduler console"
+                );
+                let status = wait_for_exit(child);
+                let restored_handler = SetConsoleCtrlHandler(None, 0) != 0;
+                assert!(
+                    restored_handler,
+                    "failed to restore the test Ctrl+C handler"
+                );
+                status
+            })
         }
     }
 
@@ -512,9 +519,8 @@ fn resident_scheduler_stays_online_until_ctrl_c_and_default_idles_out() {
         "resident scheduler should keep its heartbeat alive"
     );
 
-    send_ctrl_c(&resident);
     assert!(
-        wait_for_exit(&mut resident).success(),
+        send_ctrl_c(&mut resident).success(),
         "resident scheduler should shut down successfully after Ctrl+C"
     );
     assert_eq!(

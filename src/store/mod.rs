@@ -906,6 +906,10 @@ impl Store {
             });
         }
 
+        let (stored_reason_code, reason_summary) = classify_failure(to_state, reason_code)
+            .map(|(code, summary)| (code, Some(summary)))
+            .unwrap_or((reason_code, None));
+
         let updated = tx.execute(
             "UPDATE tasks
              SET execution_state = ?1,
@@ -917,8 +921,8 @@ impl Store {
              WHERE id = ?6 AND revision = ?7",
             params![
                 to_state.as_str(),
-                reason_code,
-                failure_summary(to_state, reason_code),
+                stored_reason_code,
+                reason_summary,
                 candidate_oid,
                 now_str,
                 task_id,
@@ -954,7 +958,7 @@ impl Store {
                 serde_json::json!({
                     "from": from_state.as_str(),
                     "to": to_state.as_str(),
-                    "reason_code": reason_code,
+                    "reason_code": stored_reason_code,
                     "revision": expected_revision + 1
                 })
                 .to_string(),
@@ -971,7 +975,7 @@ impl Store {
             execution_state: to_state,
             finalize_state: parse_finalize_state(&fin_str)?,
             cleanup_state: parse_cleanup_state(&clean_str)?,
-            reason_code: reason_code.to_owned(),
+            reason_code: stored_reason_code.to_owned(),
             deadline_at: deadline_str
                 .as_deref()
                 .map(|s| parse_utc(s, "tasks.deadline_at"))
@@ -1571,7 +1575,7 @@ impl Store {
         let mut quality_repairs = QualityRepairStats::default();
         {
             let mut task_stmt = self.conn.prepare(
-                "SELECT execution_state, quality_repairs, reason_code, updated_at FROM tasks
+                "SELECT execution_state, quality_repairs, reason_code, reason_summary, updated_at FROM tasks
                  WHERE updated_at >= ?1 AND updated_at <= ?2 AND (?3 IS NULL OR repo_id = ?3)
                  AND (?4 IS NULL OR EXISTS (SELECT 1 FROM ledger_entries l WHERE l.object_id = tasks.id AND l.channel = ?4 AND l.seq <= ?5))",
             )?;
@@ -1581,11 +1585,12 @@ impl Store {
                         r.get::<_, String>(0)?,
                         r.get::<_, u32>(1)?,
                         r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, String>(4)?,
                     ))
                 })?;
             for row in task_rows {
-                let (exec_str, repairs, reason_code, updated_str) = row?;
+                let (exec_str, repairs, reason_code, reason_summary, updated_str) = row?;
                 let updated_at = parse_utc(&updated_str, "tasks.updated_at")?;
                 if updated_at < from_utc || updated_at > to_utc {
                     continue;
@@ -1601,7 +1606,7 @@ impl Store {
                     quality_repairs.total_repairs += u64::from(repairs);
                     quality_repairs.tasks_with_repairs += 1;
                 }
-                if reason_code == "quality_repair_limit_exceeded" {
+                if reason_summary.as_deref() == Some("quality_repair_limit_exceeded") {
                     quality_repairs.max_repairs_hit += 1;
                 }
             }
@@ -4180,7 +4185,9 @@ impl Store {
                 ExecutionState::Skipped => "node_skipped",
                 _ => "terminal",
             };
-            let summary = failure_summary(agg, reason);
+            let (reason_code, reason_summary) = classify_failure(agg, reason)
+                .map(|(code, summary)| (code, Some(summary)))
+                .unwrap_or((reason, None));
             let updated = tx.execute(
                 "UPDATE graphs
                  SET execution_state = ?1,
@@ -4189,7 +4196,14 @@ impl Store {
                      revision = revision + 1,
                      updated_at = ?4
                  WHERE id = ?5 AND revision = ?6",
-                params![agg.as_str(), reason, summary, now_str, graph_id, revision],
+                params![
+                    agg.as_str(),
+                    reason_code,
+                    reason_summary,
+                    now_str,
+                    graph_id,
+                    revision
+                ],
             )?;
             if updated == 1 {
                 tx.execute(
@@ -4199,7 +4213,7 @@ impl Store {
                         graph_id,
                         serde_json::json!({
                             "execution_state": agg.as_str(),
-                            "reason_code": reason,
+                            "reason_code": reason_code,
                             "revision": revision + 1
                         })
                         .to_string(),

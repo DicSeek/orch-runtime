@@ -182,10 +182,10 @@ fn cas_transition_rejects_stale_revision() {
             None,
         )
         .unwrap();
-    assert_eq!(terminal.reason_code, reason);
+    assert_eq!(terminal.reason_code, "other");
     let log = fs::read_to_string(db_path.with_file_name("events.jsonl")).unwrap();
     let event: serde_json::Value = serde_json::from_str(&log).unwrap();
-    assert_eq!(event["reason_code"], &reason[..200]);
+    assert_eq!(event["reason_code"], "other");
     assert_eq!(event["reason_summary"], "unclassified_failure");
 }
 
@@ -753,7 +753,7 @@ fn v8_migration_backfills_failure_summaries() {
         })
         .unwrap();
     assert_eq!(version, 9);
-    assert_eq!(store.get_task("t_old").unwrap().reason_code, "wall_timeout");
+    assert_eq!(store.get_task("t_old").unwrap().reason_code, "timeout");
     assert_eq!(
         store.get_task_reason_summary("t_old").unwrap().as_deref(),
         Some("wall_timeout")
@@ -762,6 +762,15 @@ fn v8_migration_backfills_failure_summaries() {
         store.get_graph_reason_summary("g_old").unwrap().as_deref(),
         Some("node_infra_exhausted")
     );
+    let graph_reason: String = store
+        .conn
+        .query_row(
+            "SELECT reason_code FROM graphs WHERE id = 'g_old'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(graph_reason, "worker_crash");
 }
 
 #[test]

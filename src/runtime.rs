@@ -296,6 +296,12 @@ async fn run_scheduler_loop(
             .map_err(RuntimeError::from);
     }
 
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        let _ = SetConsoleCtrlHandler(None, 0);
+    }
+
     let run = scheduler.run_online(shutdown.clone(), None);
     tokio::pin!(run);
     tokio::select! {

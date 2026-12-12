@@ -18,13 +18,13 @@ pub(super) fn backfill_reason_summaries(tx: &Transaction<'_>) -> Result<(), Stor
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<Vec<(String, String, String)>, _>>()?;
         let mut update = tx.prepare(&format!(
-            "UPDATE {table} SET reason_summary = ?2 WHERE id = ?1"
+            "UPDATE {table} SET reason_code = ?2, reason_summary = ?3 WHERE id = ?1"
         ))?;
         for (id, state, reason) in rows {
-            update.execute(params![
-                id,
-                failure_summary(parse_execution_state(&state)?, &reason)
-            ])?;
+            let classified = classify_failure(parse_execution_state(&state)?, &reason);
+            if let Some((code, summary)) = classified {
+                update.execute(params![id, code, summary])?;
+            }
         }
     }
     Ok(())

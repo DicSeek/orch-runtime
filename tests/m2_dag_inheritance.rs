@@ -1230,7 +1230,21 @@ async fn assert_terminal_event_waits_for_validation(stop: ValidationStop) {
         json!({"input_tokens": 21, "cached_input_tokens": 8, "output_tokens": 13, "reasoning_tokens": 3})
     );
     let store = store.lock().unwrap();
-    assert_eq!(store.get_task(&task_id).unwrap().reason_code, reason);
+    let expected_reason_code = if terminal_state == ExecutionState::NeedsBrain {
+        "check_fail_after_repair"
+    } else {
+        reason
+    };
+    assert_eq!(
+        store.get_task(&task_id).unwrap().reason_code,
+        expected_reason_code
+    );
+    if terminal_state == ExecutionState::NeedsBrain {
+        assert_eq!(
+            store.get_task_reason_summary(&task_id).unwrap().as_deref(),
+            Some(reason)
+        );
+    }
     assert_eq!(
         store.get_task_acceptance(&task_id).unwrap().0,
         Acceptance::Fail

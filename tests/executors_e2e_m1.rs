@@ -1054,7 +1054,7 @@ target_ref = "refs/heads/orch/integration"
 
     let wait_json: Value = serde_json::from_slice(&wait_out.stdout).unwrap();
     assert_eq!(wait_json["execution_state"], "infra_exhausted");
-    assert_eq!(wait_json["reason_code"], "wall_timeout");
+    assert_eq!(wait_json["reason_code"], "timeout");
     assert!(!gem_args_log.exists());
     let calls = fs::read_to_string(&codex_log).unwrap();
     let calls: Vec<_> = calls.lines().collect();
