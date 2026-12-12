@@ -1875,7 +1875,13 @@ impl Scheduler {
     }
 
     fn worker_effort(&self, task: &TaskRecord, worker: Worker) -> Option<&str> {
-        (worker == Worker::Sol).then(|| self.config.workers.sol.effort_for(task.brief.effort))
+        (worker == Worker::Sol).then(|| {
+            self.config
+                .workers
+                .sol
+                .resolve_effort(task.brief.effort, task.brief.kind.clone())
+                .0
+        })
     }
 
     async fn run_worker_attempt(&self, mut req: AttemptRequest) -> (AttemptOutcome, u64) {
