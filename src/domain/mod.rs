@@ -1,4 +1,3 @@
-#[allow(dead_code, reason = "Stage B1 Step 2 adds the store callers")]
 pub(crate) mod failure_taxonomy;
 mod paths;
 
@@ -480,6 +479,8 @@ pub struct Receipt {
     pub execution_state: ExecutionState,
     pub finalize_state: FinalizeState,
     pub reason_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_summary: Option<String>,
     pub event_seq: u64,
     pub acceptance: Acceptance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -559,6 +560,7 @@ impl Receipt {
             execution_state: self.execution_state,
             finalize_state: self.finalize_state,
             reason_code: self.reason_code.clone(),
+            reason_summary: None,
             event_seq: self.event_seq,
             acceptance: self.acceptance,
             decision_token: self.decision_token.clone(),

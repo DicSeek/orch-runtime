@@ -245,6 +245,7 @@ fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
         execution_state: ExecutionState::NeedsBrain,
         finalize_state: FinalizeState::Pending,
         reason_code: "checks_failed".to_owned(),
+        reason_summary: Some("s".repeat(200)),
         event_seq: 42,
         acceptance: Acceptance::Fail,
         decision_token: Some("dec_01".to_owned()),
@@ -279,8 +280,12 @@ fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
         truncated: false,
     };
 
+    let full = receipt.to_bounded_json(usize::MAX).unwrap();
+    let parsed: Receipt = serde_json::from_str(&full).unwrap();
+    assert_eq!(parsed.reason_summary, receipt.reason_summary);
     let bounded = receipt.to_bounded_json(RECEIPT_MAX_BYTES).unwrap();
     assert!(bounded.len() <= RECEIPT_MAX_BYTES);
+    assert!(!bounded.contains("\"reason_summary\""));
     let parsed: Receipt = serde_json::from_str(&bounded).unwrap();
     assert!(parsed.truncated);
     assert_eq!(parsed.id, "t_01");

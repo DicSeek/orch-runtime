@@ -7,9 +7,9 @@ use thiserror::Error;
 
 use crate::{
     domain::{
-        Acceptance, Access, CleanupState, ExecutionState, FinalizeState, GraphNodeSummary,
-        GraphReceipt, MergeReceipt, Receipt, ReceiptError, ReviewSummary, RECEIPT_MAX_BYTES,
-        SCHEMA_VERSION,
+        failure_taxonomy::sanitize_reason_summary, Acceptance, Access, CleanupState,
+        ExecutionState, FinalizeState, GraphNodeSummary, GraphReceipt, MergeReceipt, Receipt,
+        ReceiptError, ReviewSummary, RECEIPT_MAX_BYTES, SCHEMA_VERSION,
     },
     executors::truncate_utf8,
     git,
@@ -279,6 +279,9 @@ async fn collect_task(
         execution_state: task.execution_state,
         finalize_state: task.finalize_state,
         reason_code: task.reason_code,
+        reason_summary: store
+            .get_task_reason_summary(&task.id)?
+            .map(|summary| sanitize_reason_summary(&summary)),
         event_seq: task.last_event_seq,
         acceptance,
         decision_token: Some(token),

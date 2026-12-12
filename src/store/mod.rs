@@ -1,3 +1,4 @@
+mod failure_taxonomy;
 mod phase2;
 mod submission_requests;
 mod terminal_events;
@@ -33,6 +34,7 @@ use crate::{
     },
 };
 
+use self::failure_taxonomy::{backfill_reason_summaries, failure_summary};
 use self::submission_requests::{replay_graph_request, replay_task_request};
 use self::terminal_events::TerminalEventLog;
 
@@ -50,7 +52,7 @@ pub(crate) use phase2::GRAPH_AUTO_MERGE_BLOCK;
 pub enum StoreError {
     #[error("invalid query: {0}")]
     InvalidQuery(String),
-    #[error("database schema version {0} is newer than supported version 8")]
+    #[error("database schema version {0} is newer than supported version 9")]
     FutureSchema(i64),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
@@ -761,6 +763,7 @@ impl Store {
             execution_state: ExecutionState::Queued,
             finalize_state: FinalizeState::Pending,
             reason_code: "queued".to_owned(),
+            reason_summary: None,
             event_seq,
             acceptance: Acceptance::NotRun,
             decision_token: None,
@@ -897,13 +900,15 @@ impl Store {
             "UPDATE tasks
              SET execution_state = ?1,
                  reason_code = ?2,
-                 candidate_oid = COALESCE(?3, candidate_oid),
+                 reason_summary = ?3,
+                 candidate_oid = COALESCE(?4, candidate_oid),
                  revision = revision + 1,
-                 updated_at = ?4
-             WHERE id = ?5 AND revision = ?6",
+                 updated_at = ?5
+             WHERE id = ?6 AND revision = ?7",
             params![
                 to_state.as_str(),
                 reason_code,
+                failure_summary(to_state, reason_code),
                 candidate_oid,
                 now_str,
                 task_id,
@@ -1211,14 +1216,17 @@ impl Store {
                 state,
                 ExecutionState::Running | ExecutionState::Verifying | ExecutionState::Reviewing
             ) {
+                let summary =
+                    failure_summary(ExecutionState::InfraExhausted, "runtime_interrupted");
                 tx.execute(
                     "UPDATE tasks
                      SET execution_state = 'infra_exhausted',
                          reason_code = 'runtime_interrupted',
+                         reason_summary = ?3,
                          revision = revision + 1,
                          updated_at = ?1
                      WHERE id = ?2",
-                    params![now_str, task_id],
+                    params![now_str, task_id, summary],
                 )?;
                 let interrupted_att = tx.execute(
                     "UPDATE attempts
@@ -4156,14 +4164,16 @@ impl Store {
                 ExecutionState::Skipped => "node_skipped",
                 _ => "terminal",
             };
+            let summary = failure_summary(agg, reason);
             let updated = tx.execute(
                 "UPDATE graphs
                  SET execution_state = ?1,
                      reason_code = ?2,
+                     reason_summary = ?3,
                      revision = revision + 1,
-                     updated_at = ?3
-                 WHERE id = ?4 AND revision = ?5",
-                params![agg.as_str(), reason, now_str, graph_id, revision],
+                     updated_at = ?4
+                 WHERE id = ?5 AND revision = ?6",
+                params![agg.as_str(), reason, summary, now_str, graph_id, revision],
             )?;
             if updated == 1 {
                 tx.execute(
@@ -5162,7 +5172,7 @@ fn check_schema_version(conn: &Connection) -> Result<(), StoreError> {
             [],
             |r| r.get(0),
         )?;
-        if version > 8 {
+        if version > 9 {
             return Err(StoreError::FutureSchema(version));
         }
     }
@@ -5213,6 +5223,11 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
                 "0008_review_queries",
                 include_str!("../../migrations/0008_review_queries.sql"),
             ),
+            (
+                9,
+                "0009_failure_taxonomy",
+                include_str!("../../migrations/0009_failure_taxonomy.sql"),
+            ),
         ] {
             let applied: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?1)",
@@ -5221,6 +5236,9 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
             )?;
             if !applied {
                 tx.execute_batch(sql)?;
+                if version == 9 {
+                    backfill_reason_summaries(&tx)?;
+                }
                 tx.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
                     params![version, name, format_utc(Utc::now())],
