@@ -32,18 +32,23 @@ pub(super) fn backfill_reason_summaries(tx: &Transaction<'_>) -> Result<(), Stor
 
 impl Store {
     pub fn get_task_reason_summary(&self, task_id: &str) -> Result<Option<String>, StoreError> {
-        Ok(self.conn.query_row(
-            "SELECT reason_summary FROM tasks WHERE id = ?1",
-            [task_id],
-            |row| row.get(0),
-        )?)
+        self.get_reason_summary("tasks", task_id)
     }
 
     pub fn get_graph_reason_summary(&self, graph_id: &str) -> Result<Option<String>, StoreError> {
+        self.get_reason_summary("graphs", graph_id)
+    }
+
+    fn get_reason_summary(&self, table: &str, id: &str) -> Result<Option<String>, StoreError> {
+        // Read-only status can open a database from before the reason_summary migration.
+        let columns = if self.readonly { "*" } else { "reason_summary" };
         Ok(self.conn.query_row(
-            "SELECT reason_summary FROM graphs WHERE id = ?1",
-            [graph_id],
-            |row| row.get(0),
+            &format!("SELECT {columns} FROM {table} WHERE id = ?1"),
+            [id],
+            |row| match row.get("reason_summary") {
+                Err(rusqlite::Error::InvalidColumnName(_)) => Ok(None),
+                result => result,
+            },
         )?)
     }
 }

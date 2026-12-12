@@ -23,10 +23,10 @@ use uuid::Uuid;
 use crate::{
     config::{BreakerConfig, Config, ConfigurationOwner, PathConflictPolicy},
     domain::{
-        aggregate_graph_execution_state, Acceptance, Access, CleanupState, DiffSummary,
-        ExecutionState, FailureClass, FinalizeAction, FinalizeState, GraphSpec, Receipt,
-        ReceiptError, TaskBrief, TaskDefaults, ValidationError, Worker, WorkerUsage,
-        RECEIPT_MAX_BYTES, SCHEMA_VERSION,
+        aggregate_graph_execution_state, failure_taxonomy::classify_failure, Acceptance, Access,
+        CleanupState, DiffSummary, ExecutionState, FailureClass, FinalizeAction, FinalizeState,
+        GraphSpec, Receipt, ReceiptError, TaskBrief, TaskDefaults, ValidationError, Worker,
+        WorkerUsage, RECEIPT_MAX_BYTES, SCHEMA_VERSION,
     },
     scheduler::path_mutex::{
         find_overlapping_projection, format_overlap_rule, project_allowed_globs,
@@ -420,6 +420,8 @@ pub struct LedgerReport {
     pub total_entries: u64,
     pub usage_coverage_ratio: Option<f64>,
     pub failure_classes: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reason_codes: BTreeMap<String, u64>,
     pub by_channel: BTreeMap<String, ChannelLedgerStats>,
     pub execution_outcomes: BTreeMap<String, u64>,
     pub quality_repairs: QualityRepairStats,
@@ -565,6 +567,14 @@ impl Store {
 
     pub fn is_readonly(&self) -> bool {
         self.readonly
+    }
+
+    pub(crate) fn with_read_snapshot<T>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let _snapshot = self.conn.unchecked_transaction()?;
+        read(self)
     }
 
     fn flush_terminal_events(&mut self) {
@@ -1557,6 +1567,7 @@ impl Store {
         }
 
         let mut execution_outcomes: BTreeMap<String, u64> = BTreeMap::new();
+        let mut reason_codes = BTreeMap::new();
         let mut quality_repairs = QualityRepairStats::default();
         {
             let mut task_stmt = self.conn.prepare(
@@ -1579,8 +1590,12 @@ impl Store {
                 if updated_at < from_utc || updated_at > to_utc {
                     continue;
                 }
-                if parse_execution_state(&exec_str)?.is_terminal() {
+                let state = parse_execution_state(&exec_str)?;
+                if state.is_terminal() {
                     *execution_outcomes.entry(exec_str).or_insert(0) += 1;
+                }
+                if let Some((code, _)) = classify_failure(state, &reason_code) {
+                    *reason_codes.entry(code.to_owned()).or_insert(0) += 1;
                 }
                 if repairs > 0 {
                     quality_repairs.total_repairs += u64::from(repairs);
@@ -1722,6 +1737,7 @@ impl Store {
             total_entries,
             usage_coverage_ratio,
             failure_classes: global_failures,
+            reason_codes,
             by_channel,
             execution_outcomes,
             quality_repairs,

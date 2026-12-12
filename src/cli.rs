@@ -14,7 +14,9 @@ use uuid::Uuid;
 
 use crate::{
     config::Config,
-    domain::{AutoMerge, CliExitCode, GraphSpec, TaskBrief},
+    domain::{
+        failure_taxonomy::sanitize_reason_summary, AutoMerge, CliExitCode, GraphSpec, TaskBrief,
+    },
     mcp::{jsonrpc_error, serve_io_with},
     receipt::{self, CollectError, CollectedReceipt},
     runtime::{self, RuntimeClient, RuntimeError},
@@ -507,80 +509,19 @@ fn run_status(id: String, config_path: PathBuf, as_json: bool) -> ExitCode {
         }
     };
 
-    match store.get_task(&id) {
-        Ok(snap) => {
-            if as_json {
-                println!(
-                    "{}",
-                    json!({
-                        "id": snap.id,
-                        "repo_id": snap.repo_id,
-                        "execution_state": snap.execution_state,
-                        "finalize_state": snap.finalize_state,
-                        "cleanup_state": snap.cleanup_state,
-                        "reason_code": snap.reason_code,
-                        "quality_repairs": snap.quality_repairs,
-                        "event_seq": snap.last_event_seq
-                    })
-                );
-            } else {
-                println!(
-                    "{} state={} finalize={} reason={} repairs={}",
-                    snap.id,
-                    snap.execution_state.as_str(),
-                    snap.finalize_state.as_str(),
-                    snap.reason_code,
-                    snap.quality_repairs
-                );
-            }
+    match status_output(&store, &id, as_json) {
+        Ok(output) => {
+            println!("{output}");
             ExitCode::SUCCESS
         }
-        Err(StoreError::NotFound { .. }) => match store.get_graph_record(&id) {
-            Ok(graph) => {
-                if as_json {
-                    println!(
-                        "{}",
-                        json!({
-                            "id": graph.id,
-                            "repo_id": graph.repo_id,
-                            "execution_state": graph.execution_state,
-                            "finalize_state": graph.finalize_state,
-                            "reason_code": graph.reason_code,
-                            "result_node_ids": graph.result_node_ids,
-                            "event_seq": graph.last_event_seq
-                        })
-                    );
-                } else {
-                    println!(
-                        "{} state={} finalize={} reason={}",
-                        graph.id,
-                        graph.execution_state.as_str(),
-                        graph.finalize_state.as_str(),
-                        graph.reason_code
-                    );
-                }
-                ExitCode::SUCCESS
+        Err(StoreError::NotFound { .. }) => {
+            if as_json {
+                println!("{}", json!({"error": "not_found", "id": id}));
+            } else {
+                eprintln!("task not found: {id}");
             }
-            Err(StoreError::NotFound { .. }) => {
-                if as_json {
-                    println!("{}", json!({"error": "not_found", "id": id}));
-                } else {
-                    eprintln!("task not found: {id}");
-                }
-                ExitCode::from(CliExitCode::NotFound.code())
-            }
-            Err(err) => {
-                if as_json {
-                    println!(
-                        "{}",
-                        json!({"error": "runtime_unavailable", "detail": err.to_string()})
-                    );
-                } else {
-                    eprintln!("runtime unavailable: {err}");
-                }
-                ExitCode::from(CliExitCode::RuntimeUnavailable.code())
-            }
-        },
+            ExitCode::from(CliExitCode::NotFound.code())
+        }
         Err(err) => {
             if as_json {
                 println!(
@@ -593,6 +534,75 @@ fn run_status(id: String, config_path: PathBuf, as_json: bool) -> ExitCode {
             ExitCode::from(CliExitCode::RuntimeUnavailable.code())
         }
     }
+}
+
+pub(crate) fn status_output(store: &Store, id: &str, as_json: bool) -> Result<String, StoreError> {
+    store.with_read_snapshot(|store| {
+        let (status, text, summary) = match store.get_task(id) {
+            Ok(task) => (
+                as_json.then(|| {
+                    json!({
+                        "id": task.id,
+                        "repo_id": task.repo_id,
+                        "execution_state": task.execution_state,
+                        "finalize_state": task.finalize_state,
+                        "cleanup_state": task.cleanup_state,
+                        "reason_code": task.reason_code,
+                        "quality_repairs": task.quality_repairs,
+                        "event_seq": task.last_event_seq
+                    })
+                }),
+                format!(
+                    "{} state={} finalize={} reason={} repairs={}",
+                    task.id,
+                    task.execution_state.as_str(),
+                    task.finalize_state.as_str(),
+                    task.reason_code,
+                    task.quality_repairs
+                ),
+                store.get_task_reason_summary(id)?,
+            ),
+            Err(StoreError::NotFound { .. }) => {
+                let graph = store.get_graph_record(id)?;
+                (
+                    as_json.then(|| {
+                        json!({
+                            "id": graph.id,
+                            "repo_id": graph.repo_id,
+                            "execution_state": graph.execution_state,
+                            "finalize_state": graph.finalize_state,
+                            "reason_code": graph.reason_code,
+                            "result_node_ids": graph.result_node_ids,
+                            "event_seq": graph.last_event_seq
+                        })
+                    }),
+                    format!(
+                        "{} state={} finalize={} reason={}",
+                        graph.id,
+                        graph.execution_state.as_str(),
+                        graph.finalize_state.as_str(),
+                        graph.reason_code
+                    ),
+                    store.get_graph_reason_summary(id)?,
+                )
+            }
+            Err(err) => return Err(err),
+        };
+        let summary = summary
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(sanitize_reason_summary);
+        Ok(if let Some(mut status) = status {
+            if let Some(summary) = summary {
+                status["reason_summary"] = json!(summary);
+            }
+            status.to_string()
+        } else if let Some(summary) = summary {
+            format!("{text} reason_summary={summary}")
+        } else {
+            text
+        })
+    })
 }
 
 #[cfg(test)]
