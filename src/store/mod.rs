@@ -785,6 +785,7 @@ impl Store {
             checks: BTreeMap::new(),
             diff: None,
             second_review: None,
+            api_signal: None,
             artifacts: BTreeMap::new(),
             truncated: false,
         };
@@ -4698,6 +4699,14 @@ impl Store {
             return Ok(None);
         };
         Ok(Some(serde_json::from_str(&raw)?))
+    }
+
+    pub fn set_api_signal(&mut self, task_id: &str, signal: &str) -> Result<(), StoreError> {
+        self.set_runtime_kv(&format!("api_signal_meta:{task_id}"), Some(signal))
+    }
+
+    pub fn get_api_signal(&self, task_id: &str) -> Result<Option<String>, StoreError> {
+        self.get_runtime_kv(&format!("api_signal_meta:{task_id}"))
     }
 
     pub fn get_breaker(

@@ -277,6 +277,7 @@ fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
             trigger: Some("files_gte_3".to_owned()),
             candidate_oid: Some("cand_01".to_owned()),
         }),
+        api_signal: None,
         artifacts,
         truncated: false,
     };
@@ -298,6 +299,45 @@ fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
     let bounded = oversized.to_bounded_json(RECEIPT_MAX_BYTES).unwrap();
     assert!(bounded.len() <= RECEIPT_MAX_BYTES);
     assert!(!bounded.contains("\"effort_source\""));
+}
+
+#[test]
+fn receipt_bounded_json_keeps_or_drops_api_signal_by_budget() {
+    let mut receipt = Receipt {
+        schema_version: 1,
+        id: "t_api".to_owned(),
+        execution_state: ExecutionState::Ready,
+        finalize_state: FinalizeState::Pending,
+        reason_code: "checks_passed".to_owned(),
+        reason_summary: Some("s".repeat(RECEIPT_MAX_BYTES)),
+        event_seq: 1,
+        acceptance: Acceptance::Pass,
+        decision_token: Some("dec_api".to_owned()),
+        merge: MergeReceipt::default(),
+        worker: Some(Worker::Sol),
+        effort_source: Some("kind".to_owned()),
+        quality_repairs: Some(0),
+        checks: BTreeMap::new(),
+        diff: None,
+        second_review: None,
+        api_signal: Some("public_api_changed".to_owned()),
+        artifacts: BTreeMap::new(),
+        truncated: false,
+    };
+
+    let bounded = receipt.to_bounded_json(RECEIPT_MAX_BYTES).unwrap();
+    assert!(bounded.len() <= RECEIPT_MAX_BYTES);
+    let parsed: Receipt = serde_json::from_str(&bounded).unwrap();
+    assert_eq!(parsed.api_signal.as_deref(), Some("public_api_changed"));
+
+    receipt.api_signal = Some("x".repeat(RECEIPT_MAX_BYTES));
+    let dropped = receipt.to_bounded_json(RECEIPT_MAX_BYTES).unwrap();
+    assert!(dropped.len() <= RECEIPT_MAX_BYTES);
+    assert!(!dropped.contains("\"api_signal\""));
+
+    receipt.api_signal = None;
+    let omitted = receipt.to_bounded_json(RECEIPT_MAX_BYTES).unwrap();
+    assert!(!omitted.contains("\"api_signal\""));
 }
 
 #[test]

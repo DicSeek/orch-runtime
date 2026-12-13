@@ -273,6 +273,11 @@ async fn collect_task(
             candidate_oid: task.candidate_oid,
         })
     };
+    let api_signal = if task.brief.access == Access::Write {
+        store.get_api_signal(&task.id)?
+    } else {
+        None
+    };
     let mut receipt = Receipt {
         schema_version: SCHEMA_VERSION,
         id: task.id.clone(),
@@ -292,6 +297,7 @@ async fn collect_task(
         checks: store.list_check_runs(&task.id).unwrap_or_default(),
         diff,
         second_review,
+        api_signal,
         artifacts: store.list_task_artifacts(&task.id).unwrap_or_default(),
         truncated: false,
     };

@@ -818,6 +818,63 @@ fn v9_migration_adds_effort_source() {
 }
 
 #[tokio::test]
+async fn api_signal_reaches_terminal_events_and_receipts() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("orch.sqlite3")).unwrap();
+    let cfg = test_config(dir.path());
+    store.sync_repos(&cfg).unwrap();
+
+    let mut cases = Vec::new();
+    for (req_id, signal) in [
+        ("sig-changed", Some("public_api_changed")),
+        ("sig-clear", Some("clear")),
+        ("sig-absent", None),
+    ] {
+        let mut brief = sample_brief("orch-pilot", "api signal");
+        brief.access = crate::domain::Access::Write;
+        let id = store
+            .enqueue_task_idempotent("dispatch", req_id, &brief, "base", TaskDefaults::default())
+            .unwrap()
+            .receipt
+            .id;
+        if let Some(sig) = signal {
+            store.set_api_signal(&id, sig).unwrap();
+        }
+        store
+            .transition_execution_state(
+                &id,
+                0,
+                ExecutionState::Canceled,
+                "user_canceled",
+                None,
+                None,
+            )
+            .unwrap();
+        let locked = std::sync::Mutex::new(store);
+        let receipt = crate::receipt::collect(&locked, &id, None, false)
+            .await
+            .unwrap();
+        let receipt_json: serde_json::Value = serde_json::from_str(&receipt.json).unwrap();
+        match signal {
+            Some(sig) => assert_eq!(receipt_json["api_signal"], sig),
+            None => assert!(receipt_json.get("api_signal").is_none()),
+        }
+        store = locked.into_inner().unwrap();
+        cases.push(signal);
+    }
+
+    let log = fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+    assert_eq!(log.lines().count(), 3);
+    for (line, signal) in log.lines().zip(cases) {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        match signal {
+            Some(sig) => assert_eq!(event["api_signal"], sig),
+            None => assert!(event.get("api_signal").is_none()),
+        }
+    }
+}
+
+#[tokio::test]
 async fn effort_sources_reach_terminal_events_and_receipts() {
     let dir = tempdir().unwrap();
     let mut store = Store::open(dir.path().join("orch.sqlite3")).unwrap();

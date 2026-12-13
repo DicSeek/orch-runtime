@@ -1798,6 +1798,8 @@ impl Scheduler {
                             })
                             .await
                             .unwrap_or(git::mergetx_risk::ApiRiskSignal::Unavailable);
+                            let mut store = self.store.lock().expect("store lock");
+                            store.set_api_signal(&task.id, api_risk.as_str())?;
                         }
                         let trigger = match policy {
                             SecondReview::Off => None,

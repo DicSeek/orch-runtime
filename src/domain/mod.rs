@@ -500,6 +500,8 @@ pub struct Receipt {
     pub diff: Option<DiffSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_review: Option<ReviewSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_signal: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub artifacts: BTreeMap<String, String>,
     #[serde(default)]
@@ -574,6 +576,7 @@ impl Receipt {
             checks: BTreeMap::new(),
             diff: None,
             second_review: None,
+            api_signal: None,
             artifacts: BTreeMap::new(),
             truncated: true,
         };
@@ -610,6 +613,10 @@ impl Receipt {
         receipt.second_review = self.second_review.clone();
         if !update_if_fits(&receipt, &mut json, max_bytes)? {
             receipt.second_review = None;
+        }
+        receipt.api_signal = self.api_signal.clone();
+        if !update_if_fits(&receipt, &mut json, max_bytes)? {
+            receipt.api_signal = None;
         }
         for (check, result) in &self.checks {
             if check.len().saturating_add(result.len()) > max_bytes {

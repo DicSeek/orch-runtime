@@ -196,6 +196,16 @@ fn terminal_event(conn: &Connection, task_id: &str) -> Result<Value, StoreError>
     if let Some(summary) = reason_summary {
         event["reason_summary"] = json!(sanitize_reason_summary(&summary));
     }
+    let api_signal: Option<String> = conn
+        .query_row(
+            "SELECT value FROM runtime_state WHERE key = ?1",
+            params![format!("api_signal_meta:{task_id}")],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(signal) = api_signal.filter(|value| is_identifier(value)) {
+        event["api_signal"] = json!(signal);
+    }
     Ok(event)
 }
 

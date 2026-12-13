@@ -104,6 +104,10 @@ impl Scheduler {
             candidate,
             &risk_files,
         );
+        {
+            let mut store = self.store.lock().expect("store lock");
+            store.set_api_signal(&task.id, api_signal.as_str())?;
+        }
         if let Some(reason) = api_risk_reason(api_signal) {
             return Ok(Some(reason));
         }
