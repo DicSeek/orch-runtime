@@ -239,6 +239,8 @@ pub(crate) async fn add_detached_worktree(
     run_git(
         repo_root,
         vec![
+            "-c".to_owned(),
+            "core.autocrlf=false".to_owned(),
             "worktree".to_owned(),
             "add".to_owned(),
             "--detach".to_owned(),

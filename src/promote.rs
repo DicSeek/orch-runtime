@@ -101,38 +101,10 @@ pub async fn promote(
         return Err(err.into());
     }
 
-    let timeout = Duration::from_secs(config.runtime.validator_timeout_s);
-    if let Err(err) = normalize_worktree_index(&wt_path, timeout).await {
-        git::remove_detached_worktree(&repo.root, &wt_path).await;
-        return Err(err);
-    }
-
     let result = run_promote_checks_and_advance(&config, &repo, &wt_path, &mut outcome).await;
     git::remove_detached_worktree(&repo.root, &wt_path).await;
     result?;
     Ok(outcome)
-}
-
-async fn normalize_worktree_index(wt_path: &Path, timeout: Duration) -> Result<(), PromoteError> {
-    let mut spec = CommandSpec::new(
-        "git",
-        vec!["status".to_owned(), "--porcelain".to_owned()],
-        wt_path,
-    );
-    spec.env
-        .insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
-    let out = run_command_in_job(spec, timeout, CancellationToken::new()).await?;
-    if !out.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        let detail = if stderr.is_empty() { stdout } else { stderr };
-        return Err(GitError::CommandFailed {
-            args: "status --porcelain".to_owned(),
-            detail,
-        }
-        .into());
-    }
-    Ok(())
 }
 
 async fn run_promote_checks_and_advance(
@@ -647,17 +619,23 @@ mod tests {
         assert_no_promote_worktrees(dir.path());
     }
 
-    fn write_git_clean_stub(dir: &Path, name: &str, dirty_first: bool) -> std::path::PathBuf {
+    enum StubDirt {
+        Clean,
+        ModifyTracked,
+        Untracked,
+    }
+
+    fn write_git_clean_stub(dir: &Path, name: &str, dirt: StubDirt) -> std::path::PathBuf {
         #[cfg(windows)]
         {
             let path = dir.join(format!("{name}.cmd"));
-            let mutate = if dirty_first {
-                "echo dirty>>README.md\r\n"
-            } else {
-                ""
+            let mutate = match dirt {
+                StubDirt::Clean => "",
+                StubDirt::ModifyTracked => "echo dirty>>README.md\r\n",
+                StubDirt::Untracked => "echo extra>untracked.txt\r\n",
             };
             let script = format!(
-                "@echo off\r\n{mutate}for /f \"delims=\" %%i in ('git status --porcelain') do exit /b 1\r\nexit /b 0\r\n"
+                "@echo off\r\n{mutate}for /f \"delims=\" %%i in ('git status --porcelain') do exit /b 1\r\ngit ls-files --eol -- README.md | findstr /r \"i/lf.*w/lf\" >nul || exit /b 1\r\nexit /b 0\r\n"
             );
             fs::write(&path, script).unwrap();
             path
@@ -666,13 +644,13 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let path = dir.join(format!("{name}.sh"));
-            let mutate = if dirty_first {
-                "echo dirty >> README.md\n"
-            } else {
-                ""
+            let mutate = match dirt {
+                StubDirt::Clean => "",
+                StubDirt::ModifyTracked => "echo dirty >> README.md\n",
+                StubDirt::Untracked => "echo extra > untracked.txt\n",
             };
             let script = format!(
-                "#!/bin/sh\n{mutate}if [ -n \"$(git status --porcelain)\" ]; then exit 1; fi\nexit 0\n"
+                "#!/bin/sh\n{mutate}if [ -n \"$(git status --porcelain)\" ]; then exit 1; fi\ngit ls-files --eol -- README.md | grep -q 'i/lf.*w/lf' || exit 1\nexit 0\n"
             );
             fs::write(&path, script).unwrap();
             let mut perms = fs::metadata(&path).unwrap().permissions();
@@ -699,7 +677,7 @@ mod tests {
         );
 
         let chk_ok = write_stub_script(dir.path(), "chk_ok", 0);
-        let tj_dirty = write_git_clean_stub(dir.path(), "tj_dirty", true);
+        let tj_dirty = write_git_clean_stub(dir.path(), "tj_dirty", StubDirt::ModifyTracked);
         let cfg_dirty = write_promote_config(dir.path(), &repo, &tj_dirty, &chk_ok);
         let out_dirty = promote(&cfg_dirty, "pilot", Uuid::new_v4()).await.unwrap();
         assert!(!out_dirty.promoted);
@@ -711,7 +689,21 @@ mod tests {
         assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), base_oid);
         assert_no_promote_worktrees(dir.path());
 
-        let tj_clean = write_git_clean_stub(dir.path(), "tj_clean", false);
+        let tj_untracked = write_git_clean_stub(dir.path(), "tj_untracked", StubDirt::Untracked);
+        let cfg_untracked = write_promote_config(dir.path(), &repo, &tj_untracked, &chk_ok);
+        let out_untracked = promote(&cfg_untracked, "pilot", Uuid::new_v4())
+            .await
+            .unwrap();
+        assert!(!out_untracked.promoted);
+        assert_eq!(out_untracked.reason, "checks_failed");
+        assert_eq!(
+            out_untracked.checks.get("tracejit").map(String::as_str),
+            Some("fail")
+        );
+        assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), base_oid);
+        assert_no_promote_worktrees(dir.path());
+
+        let tj_clean = write_git_clean_stub(dir.path(), "tj_clean", StubDirt::Clean);
         let cfg_clean = write_promote_config(dir.path(), &repo, &tj_clean, &chk_ok);
         let out_clean = promote(&cfg_clean, "pilot", Uuid::new_v4()).await.unwrap();
         assert!(out_clean.promoted);
