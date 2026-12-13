@@ -108,6 +108,7 @@ pub(crate) async fn enqueue_task(
     }
     let repo = RepoConfig {
         target_ref: git_repo.adhoc_target(),
+        primary_ref: "refs/heads/main".to_owned(),
         root: git_repo.root,
         policy_version: 1,
         forbidden_paths: Vec::new(),

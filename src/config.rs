@@ -91,6 +91,8 @@ pub struct RuntimeConfig {
     pub path_conflict_policy: PathConflictPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mergetx_bin: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tracejit_bin: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -123,6 +125,7 @@ impl Default for RuntimeConfig {
             sol_max_parallel: 5,
             path_conflict_policy: PathConflictPolicy::Serialize,
             mergetx_bin: Some(detect_mergetx_bin()),
+            tracejit_bin: None,
         }
     }
 }
@@ -271,6 +274,8 @@ impl Default for BreakerConfig {
 pub struct RepoConfig {
     pub root: PathBuf,
     pub target_ref: String,
+    #[serde(default = "default_primary_ref")]
+    pub primary_ref: String,
     #[serde(default = "one")]
     pub policy_version: u32,
     #[serde(default)]
@@ -334,6 +339,11 @@ impl Config {
                     *path = base.join(&*path);
                 }
             }
+            if let Some(path) = &mut config.runtime.tracejit_bin {
+                if path.components().count() > 1 {
+                    *path = base.join(&*path);
+                }
+            }
             let codex_bin = &mut config.workers.sol.codex_bin;
             if codex_bin.components().count() > 1 {
                 *codex_bin = base.join(&*codex_bin);
@@ -378,6 +388,12 @@ impl Config {
             if !valid_branch_ref(&repo.target_ref) {
                 return Err(ValidationError::new(
                     "repos.target_ref",
+                    "must be a valid refs/heads/ reference",
+                ));
+            }
+            if !valid_branch_ref(&repo.primary_ref) {
+                return Err(ValidationError::new(
+                    "repos.primary_ref",
                     "must be a valid refs/heads/ reference",
                 ));
             }
@@ -460,6 +476,9 @@ impl Config {
         }
         if !(1..=5).contains(&runtime.sol_max_parallel) {
             return Err(ValidationError::new("sol_max_parallel", "must be in 1..=5"));
+        }
+        if let Some(path) = &runtime.tracejit_bin {
+            validate_path("runtime.tracejit_bin", path)?;
         }
         for (field, path) in [
             ("runtime.db_path", &runtime.db_path),
@@ -547,6 +566,10 @@ fn valid_branch_ref(reference: &str) -> bool {
 
 fn enabled() -> bool {
     true
+}
+
+fn default_primary_ref() -> String {
+    "refs/heads/main".to_owned()
 }
 
 fn one() -> u32 {

@@ -22,12 +22,13 @@ use crate::{
     },
 };
 
+pub(crate) use phase2::ensure_direct_ref;
 pub use phase2::INTEGRATION_REF;
 pub(crate) use phase2::{
     align_baseline, commit_is_ancestor, committed_diff, identify_repo, inspect_repo, is_adhoc_ref,
     seed_adhoc_ref, verify_whitespace, ZERO_OID,
 };
-use phase2::{ensure_direct_ref, git_output, run_git_exact, update_ref_cas};
+use phase2::{git_output, run_git_exact, update_ref_cas};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const ORCH_GIT_AUTHOR_NAME: &str = "OrchRuntime";

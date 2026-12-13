@@ -1,5 +1,24 @@
 use super::*;
 
+#[test]
+fn parses_explicit_primary_ref_and_rejects_unknown_repo_field() {
+    let explicit = base_valid_toml().replace(
+        "target_ref = \"refs/heads/orch/integration\"",
+        "target_ref = \"refs/heads/orch/integration\"\nprimary_ref = \"refs/heads/master\"",
+    );
+    let cfg = Config::parse(&explicit).unwrap();
+    assert_eq!(cfg.repos["orch-pilot"].primary_ref, "refs/heads/master");
+
+    let unknown = base_valid_toml().replace(
+        "target_ref = \"refs/heads/orch/integration\"",
+        "target_ref = \"refs/heads/orch/integration\"\nunknown_repo_field = 1",
+    );
+    assert!(matches!(
+        Config::parse(&unknown),
+        Err(ConfigError::Toml { .. })
+    ));
+}
+
 fn base_valid_toml() -> &'static str {
     r#"
 schema_version = 1
@@ -30,6 +49,8 @@ fn parses_valid_config_with_defaults() {
     assert_eq!(cfg.runtime.timeout_resume_limit, 1);
     assert_eq!(cfg.runtime.quality_repair_limit, 2);
     assert_eq!(cfg.runtime.sol_max_parallel, 5);
+    assert_eq!(cfg.repos["orch-pilot"].primary_ref, "refs/heads/main");
+    assert!(cfg.runtime.tracejit_bin.is_none());
     assert!(cfg.workers.hydrogen.gemlatch_bin.is_none());
 }
 

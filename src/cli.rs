@@ -18,6 +18,7 @@ use crate::{
         failure_taxonomy::sanitize_reason_summary, AutoMerge, CliExitCode, GraphSpec, TaskBrief,
     },
     mcp::{jsonrpc_error, serve_io_with},
+    promote,
     receipt::{self, CollectError, CollectedReceipt},
     runtime::{self, RuntimeClient, RuntimeError},
     store::{Store, StoreError},
@@ -69,6 +70,17 @@ pub enum Commands {
         resident: bool,
     },
     /// Reconcile interrupted finalizations and verified cleanup records while stopped.
+    /// Run preflight checks before promoting a repository's primary branch.
+    Promote {
+        repo_id: String,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        request_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reconcile interrupted finalizations and verified cleanup records while stopped.
     #[command(name = "maint", visible_alias = "maintenance")]
     Maintenance {
         #[arg(long)]
@@ -107,6 +119,12 @@ pub async fn run_cli() -> ExitCode {
             collect,
         } => run_wait(&id, &config, timeout, collect).await,
         Commands::Status { id, config, json } => run_status(id, config, json),
+        Commands::Promote {
+            repo_id,
+            config,
+            request_id,
+            json,
+        } => run_promote(repo_id, config, request_id, json).await,
         Commands::Scheduler { config, resident } => {
             let filter = tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -458,6 +476,42 @@ fn write_result(exit: CliExitCode, json: &str) -> ExitCode {
     match write_line(json) {
         Ok(()) => ExitCode::from(exit.code()),
         Err(err) => stderr_error("stdout_unavailable", err),
+    }
+}
+
+async fn run_promote(
+    repo_id: String,
+    config_path: PathBuf,
+    request_id: String,
+    as_json: bool,
+) -> ExitCode {
+    let uuid = match promote::parse_request_id(&request_id) {
+        Ok(uuid) => uuid,
+        Err(err) => return stderr_error(err.code(), err),
+    };
+    match promote::preflight(&config_path, &repo_id, uuid).await {
+        Ok(outcome) => {
+            let line = if as_json {
+                serde_json::to_string(&outcome).expect("serialize promote outcome")
+            } else {
+                format!(
+                    "{} reason={} promoted={} primary={} target={} checked_out={}",
+                    outcome.repo_id,
+                    outcome.reason,
+                    outcome.promoted,
+                    outcome.primary_oid,
+                    outcome.target_oid,
+                    outcome.primary_checked_out
+                )
+            };
+            let exit = if outcome.reason == "diverged_primary" {
+                CliExitCode::Failed
+            } else {
+                CliExitCode::Ready
+            };
+            write_result(exit, &line)
+        }
+        Err(err) => stderr_error(err.code(), err),
     }
 }
 

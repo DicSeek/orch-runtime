@@ -7,6 +7,7 @@ pub mod executors;
 pub mod git;
 pub mod mcp;
 pub mod platform;
+pub mod promote;
 mod receipt;
 mod runtime;
 pub mod scheduler;

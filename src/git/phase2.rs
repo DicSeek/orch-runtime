@@ -113,7 +113,7 @@ pub(crate) async fn commit_is_ancestor(
     }
 }
 
-pub(super) async fn ensure_direct_ref(root: &Path, reference: &str) -> Result<(), GitError> {
+pub(crate) async fn ensure_direct_ref(root: &Path, reference: &str) -> Result<(), GitError> {
     let args = ["symbolic-ref", "--quiet", reference].map(str::to_owned);
     let out = git_output(root, &args, false).await?;
     match (out.exit_code, out.canceled || out.timed_out) {
