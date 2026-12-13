@@ -2135,6 +2135,159 @@ impl Scheduler {
             }
         }
 
+        let primary_channel = match reviewer_worker {
+            Worker::Hydrogen => "hydrogen",
+            Worker::Sol => "sol",
+        };
+        let primary_res = self
+            .run_single_review_attempt(
+                task,
+                revision,
+                candidate_oid,
+                trigger,
+                reviewer_worker,
+                primary_channel,
+                review_attempt_no,
+                false,
+                review_worktree.clone(),
+                diff_paths.clone(),
+                &task_cancel,
+            )
+            .await?;
+
+        let can_fallback = reviewer_worker == Worker::Hydrogen;
+        let (final_worker, final_channel, final_res) = match primary_res {
+            ReviewAttemptResult::Settled => return Ok(()),
+            ReviewAttemptResult::Completed {
+                now_done,
+                parsed: Some(rv),
+                evidence_id,
+            } => (
+                reviewer_worker,
+                primary_channel,
+                ReviewAttemptResult::Completed {
+                    now_done,
+                    parsed: Some(rv),
+                    evidence_id,
+                },
+            ),
+            ReviewAttemptResult::Completed {
+                now_done,
+                parsed: None,
+                evidence_id,
+            } if !can_fallback => (
+                reviewer_worker,
+                primary_channel,
+                ReviewAttemptResult::Completed {
+                    now_done,
+                    parsed: None,
+                    evidence_id,
+                },
+            ),
+            ReviewAttemptResult::Unavailable { now_done } if !can_fallback => (
+                reviewer_worker,
+                primary_channel,
+                ReviewAttemptResult::Unavailable { now_done },
+            ),
+            ReviewAttemptResult::Completed { parsed: None, .. }
+            | ReviewAttemptResult::Unavailable { .. } => {
+                let fallback_res = self
+                    .run_single_review_attempt(
+                        task,
+                        revision,
+                        candidate_oid,
+                        trigger,
+                        Worker::Sol,
+                        "sol_fallback",
+                        review_attempt_no + 1,
+                        true,
+                        review_worktree,
+                        diff_paths,
+                        &task_cancel,
+                    )
+                    .await?;
+                match fallback_res {
+                    ReviewAttemptResult::Settled => return Ok(()),
+                    other => (Worker::Sol, "sol_fallback", other),
+                }
+            }
+        };
+
+        let mut store = self.store.lock().expect("store lock");
+        match final_res {
+            ReviewAttemptResult::Settled => Ok(()),
+            ReviewAttemptResult::Completed {
+                now_done,
+                parsed,
+                evidence_id,
+            } => {
+                let blockers_clear = parsed.as_ref().is_some_and(|review| review.blockers_clear);
+                let (recorded_verdict, next_state, reason_code) =
+                    evaluate_parsed_review(parsed, candidate_oid);
+                let review_id = store.record_review_run_with_channel(
+                    &task.id,
+                    candidate_oid,
+                    &task.base_oid,
+                    final_worker,
+                    recorded_verdict,
+                    task.deadline_at.unwrap_or(now_done),
+                    evidence_id.as_deref(),
+                    Some(final_channel),
+                )?;
+                if recorded_verdict == "pass" && blockers_clear {
+                    store.record_review_blockers_clear(&review_id)?;
+                }
+                let _ = try_transition(
+                    &mut store,
+                    &task.id,
+                    revision,
+                    next_state,
+                    reason_code,
+                    None,
+                    None,
+                )?;
+                Ok(())
+            }
+            ReviewAttemptResult::Unavailable { now_done } => {
+                store.record_review_run_with_channel(
+                    &task.id,
+                    candidate_oid,
+                    &task.base_oid,
+                    final_worker,
+                    "inconclusive",
+                    task.deadline_at.unwrap_or(now_done),
+                    None,
+                    Some(final_channel),
+                )?;
+                let _ = try_transition(
+                    &mut store,
+                    &task.id,
+                    revision,
+                    ExecutionState::NeedsBrain,
+                    "second_review_unavailable",
+                    None,
+                    None,
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn run_single_review_attempt(
+        &self,
+        task: &TaskRecord,
+        revision: u64,
+        candidate_oid: &str,
+        trigger: &str,
+        reviewer_worker: Worker,
+        review_channel: &'static str,
+        review_attempt_no: u32,
+        read_only_diagnosis: bool,
+        review_worktree: Option<PathBuf>,
+        diff_paths: BTreeMap<String, PathBuf>,
+        task_cancel: &CancellationToken,
+    ) -> Result<ReviewAttemptResult, StoreError> {
         let remaining = self.remaining_until_opt(task.deadline_at);
         if remaining.is_zero() {
             let mut store = self.store.lock().expect("store lock");
@@ -2147,7 +2300,7 @@ impl Scheduler {
                 None,
                 None,
             )?;
-            return Ok(());
+            return Ok(ReviewAttemptResult::Settled);
         }
 
         let attempt_limit = self.attempt_limit(task, reviewer_worker);
@@ -2160,6 +2313,15 @@ impl Scheduler {
 
         let (attempt_id, permit) = {
             let mut store = self.store.lock().expect("store lock");
+            store.set_second_review_meta(
+                &task.id,
+                &SecondReviewMeta {
+                    trigger: trigger.to_owned(),
+                    reviewer: reviewer_worker,
+                    explicit_review_task_id: None,
+                    review_channel: Some(review_channel.to_owned()),
+                },
+            )?;
             let Some(attempt_id) = store.record_worker_attempt(
                 &task.id,
                 review_attempt_no,
@@ -2169,7 +2331,7 @@ impl Scheduler {
                 attempt_deadline,
             )?
             else {
-                return Ok(());
+                return Ok(ReviewAttemptResult::Settled);
             };
             let permit = store.acquire_breaker_permit(
                 &breaker_key,
@@ -2181,6 +2343,7 @@ impl Scheduler {
         };
 
         if let Some(last_failure_class) = blocked_breaker_failure(&permit) {
+            let now_done = self.now_utc();
             let mut store = self.store.lock().expect("store lock");
             store.finish_attempt_with_ledger(
                 &attempt_id,
@@ -2190,32 +2353,14 @@ impl Scheduler {
                 &attempt_ledger(
                     task,
                     (reviewer_worker, "review"),
-                    self.now_utc(),
+                    now_done,
                     0,
                     "failed",
                     last_failure_class,
                     None,
                 ),
             )?;
-            store.record_review_run(
-                &task.id,
-                candidate_oid,
-                &task.base_oid,
-                reviewer_worker,
-                "inconclusive",
-                task.deadline_at.unwrap_or_else(|| self.now_utc()),
-                None,
-            )?;
-            let _ = try_transition(
-                &mut store,
-                &task.id,
-                revision,
-                ExecutionState::NeedsBrain,
-                "second_review_unavailable",
-                None,
-                None,
-            )?;
-            return Ok(());
+            return Ok(ReviewAttemptResult::Unavailable { now_done });
         }
 
         let mut review_task = task.clone();
@@ -2240,7 +2385,7 @@ impl Scheduler {
             worker: reviewer_worker,
             worktree_path: review_worktree,
             upstream_artifact_paths: diff_paths,
-            read_only_diagnosis: false,
+            read_only_diagnosis,
             resume_session_id: None,
             repair_feedback: None,
             timeout_resume: false,
@@ -2281,7 +2426,7 @@ impl Scheduler {
                     None,
                     None,
                 )?;
-                Ok(())
+                Ok(ReviewAttemptResult::Settled)
             }
             AttemptOutcome::TimedOut {
                 kind,
@@ -2324,27 +2469,10 @@ impl Scheduler {
                         None,
                         None,
                     )?;
+                    Ok(ReviewAttemptResult::Settled)
                 } else {
-                    store.record_review_run(
-                        &task.id,
-                        candidate_oid,
-                        &task.base_oid,
-                        reviewer_worker,
-                        "inconclusive",
-                        task.deadline_at.unwrap_or(now_done),
-                        None,
-                    )?;
-                    let _ = try_transition(
-                        &mut store,
-                        &task.id,
-                        revision,
-                        ExecutionState::NeedsBrain,
-                        "second_review_unavailable",
-                        None,
-                        None,
-                    )?;
+                    Ok(ReviewAttemptResult::Unavailable { now_done })
                 }
-                Ok(())
             }
             AttemptOutcome::ChannelFault {
                 failure_class,
@@ -2376,25 +2504,7 @@ impl Scheduler {
                         usage,
                     ),
                 )?;
-                store.record_review_run(
-                    &task.id,
-                    candidate_oid,
-                    &task.base_oid,
-                    reviewer_worker,
-                    "inconclusive",
-                    task.deadline_at.unwrap_or(now_done),
-                    None,
-                )?;
-                let _ = try_transition(
-                    &mut store,
-                    &task.id,
-                    revision,
-                    ExecutionState::NeedsBrain,
-                    "second_review_unavailable",
-                    None,
-                    None,
-                )?;
-                Ok(())
+                Ok(ReviewAttemptResult::Unavailable { now_done })
             }
             AttemptOutcome::Completed {
                 session_id: new_sid,
@@ -2440,31 +2550,11 @@ impl Scheduler {
                 };
 
                 let parsed = parse_review_verdict(&summary);
-                let blockers_clear = parsed.as_ref().is_some_and(|review| review.blockers_clear);
-                let (recorded_verdict, next_state, reason_code) =
-                    evaluate_parsed_review(parsed, candidate_oid);
-                let review_id = store.record_review_run(
-                    &task.id,
-                    candidate_oid,
-                    &task.base_oid,
-                    reviewer_worker,
-                    recorded_verdict,
-                    task.deadline_at.unwrap_or(now_done),
-                    evidence_id.as_deref(),
-                )?;
-                if recorded_verdict == "pass" && blockers_clear {
-                    store.record_review_blockers_clear(&review_id)?;
-                }
-                let _ = try_transition(
-                    &mut store,
-                    &task.id,
-                    revision,
-                    next_state,
-                    reason_code,
-                    None,
-                    None,
-                )?;
-                Ok(())
+                Ok(ReviewAttemptResult::Completed {
+                    now_done,
+                    parsed,
+                    evidence_id,
+                })
             }
         }
     }
@@ -2608,6 +2698,18 @@ impl Drop for LeaseGuard {
     fn drop(&mut self) {
         self.release_inner();
     }
+}
+
+enum ReviewAttemptResult {
+    Settled,
+    Unavailable {
+        now_done: DateTime<Utc>,
+    },
+    Completed {
+        now_done: DateTime<Utc>,
+        parsed: Option<crate::acceptance::ParsedReviewVerdict>,
+        evidence_id: Option<String>,
+    },
 }
 
 fn evaluate_parsed_review(
