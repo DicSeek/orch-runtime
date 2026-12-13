@@ -206,6 +206,20 @@ fn terminal_event(conn: &Connection, task_id: &str) -> Result<Value, StoreError>
     if let Some(signal) = api_signal.filter(|value| is_identifier(value)) {
         event["api_signal"] = json!(signal);
     }
+    let review_channel: Option<String> = conn
+        .query_row(
+            "SELECT review_channel FROM review_runs
+             WHERE task_id = ?1
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(ch) = review_channel.filter(|value| is_identifier(value)) {
+        event["review_channel"] = json!(ch);
+    }
     Ok(event)
 }
 

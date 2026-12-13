@@ -534,6 +534,8 @@ pub struct DiffSummary {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct ReviewSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_channel: Option<String>,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<Worker>,

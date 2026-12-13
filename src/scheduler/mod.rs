@@ -2086,6 +2086,7 @@ impl Scheduler {
                             trigger: trigger.to_owned(),
                             reviewer: reviewer_worker,
                             explicit_review_task_id: Some(review_node.id.clone()),
+                            review_channel: None,
                         },
                     )?;
                     let _ = try_transition(
@@ -2111,6 +2112,7 @@ impl Scheduler {
                     trigger: trigger.to_owned(),
                     reviewer: reviewer_worker,
                     explicit_review_task_id: None,
+                    review_channel: None,
                 },
             )?;
             revision = match try_transition(

@@ -276,6 +276,7 @@ fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
             worker: Some(Worker::Hydrogen),
             trigger: Some("files_gte_3".to_owned()),
             candidate_oid: Some("cand_01".to_owned()),
+            review_channel: None,
         }),
         api_signal: None,
         artifacts,

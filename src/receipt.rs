@@ -255,8 +255,11 @@ async fn collect_task(
         Some(ReviewSummary {
             status: run.verdict,
             worker: Some(run.reviewer),
-            trigger: meta.map(|m| m.trigger),
+            trigger: meta.as_ref().map(|m| m.trigger.clone()),
             candidate_oid: Some(run.candidate_oid),
+            review_channel: run
+                .review_channel
+                .or_else(|| meta.and_then(|m| m.review_channel)),
         })
     } else if task.brief.access == Access::Write && task.execution_state == ExecutionState::Ready {
         Some(ReviewSummary {
@@ -264,6 +267,7 @@ async fn collect_task(
             worker: None,
             trigger: None,
             candidate_oid: task.candidate_oid.clone(),
+            review_channel: None,
         })
     } else {
         meta.map(|meta| ReviewSummary {
@@ -271,6 +275,7 @@ async fn collect_task(
             worker: Some(meta.reviewer),
             trigger: Some(meta.trigger),
             candidate_oid: task.candidate_oid,
+            review_channel: meta.review_channel,
         })
     };
     let api_signal = if task.brief.access == Access::Write {

@@ -46,6 +46,7 @@ const MIGRATION_0005: &str = include_str!("../../migrations/0005_validation_even
 const MIGRATION_0006: &str = include_str!("../../migrations/0006_phase2.sql");
 const MIGRATION_0007: &str = include_str!("../../migrations/0007_configuration_owner.sql");
 const MIGRATION_0010: &str = include_str!("../../migrations/0010_effort_by_kind.sql");
+const MIGRATION_0011: &str = include_str!("../../migrations/0011_second_review_channel.sql");
 pub(crate) use phase2::AutoMergeState;
 pub(crate) use phase2::GRAPH_AUTO_MERGE_BLOCK;
 
@@ -393,6 +394,8 @@ pub struct SecondReviewStats {
     pub inconclusive: u64,
     pub explicit_reused: u64,
     pub internal_spawned: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_channel: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -455,6 +458,7 @@ pub struct ReviewRunRecord {
     pub reviewer: Worker,
     pub verdict: String,
     pub blockers_clear: bool,
+    pub review_channel: Option<String>,
     pub deadline_at: DateTime<Utc>,
     pub evidence_artifact_id: Option<String>,
     pub created_at: DateTime<Utc>,
@@ -466,6 +470,8 @@ pub struct SecondReviewMeta {
     pub reviewer: Worker,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_review_task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_channel: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1696,6 +1702,27 @@ impl Store {
         };
 
         let mut second_review_stats = SecondReviewStats::default();
+        {
+            let mut ch_stmt = self
+                .conn
+                .prepare("SELECT r.created_at, r.review_channel FROM review_runs r JOIN tasks t ON t.id = r.task_id
+                WHERE r.created_at >= ?1 AND r.created_at <= ?2 AND (?3 IS NULL OR t.repo_id = ?3)
+                AND (?4 IS NULL OR r.reviewer = ?4) AND r.review_channel IS NOT NULL")?;
+            let ch_rows = ch_stmt.query_map(params![from, to, repo_id, channel], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in ch_rows {
+                let (created_str, review_channel) = row?;
+                let created_at = parse_utc(&created_str, "review_runs.created_at")?;
+                if created_at < from_utc || created_at > to_utc {
+                    continue;
+                }
+                *second_review_stats
+                    .by_channel
+                    .entry(review_channel)
+                    .or_insert(0) += 1;
+            }
+        }
         {
             let mut rev_stmt = self
                 .conn
@@ -4610,6 +4637,57 @@ impl Store {
         Ok(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_review_run_with_channel(
+        &mut self,
+        task_id: &str,
+        candidate_oid: &str,
+        input_digest: &str,
+        reviewer: Worker,
+        verdict: &str,
+        deadline_at: DateTime<Utc>,
+        evidence_artifact_id: Option<&str>,
+        review_channel: Option<&str>,
+    ) -> Result<String, StoreError> {
+        self.ensure_writable()?;
+        let id = format!("rev_{}", Uuid::new_v4().simple());
+        let now_str = format_utc(Utc::now());
+        self.conn.execute(
+            "INSERT INTO review_runs (
+                id, task_id, candidate_oid, input_digest, reviewer, verdict,
+                deadline_at, evidence_artifact_id, created_at, review_channel
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                task_id,
+                candidate_oid,
+                input_digest,
+                reviewer.as_str(),
+                verdict,
+                format_utc(deadline_at),
+                evidence_artifact_id,
+                now_str,
+                review_channel
+            ],
+        )?;
+        Ok(id)
+    }
+
+    pub fn get_review_channel(&self, task_id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT review_channel FROM review_runs
+                 WHERE task_id = ?1
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 1",
+                params![task_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     pub fn get_latest_review_run(
         &self,
         task_id: &str,
@@ -4666,6 +4744,7 @@ impl Store {
             )| {
                 let reviewer = parse_worker(&reviewer_str)?;
                 Ok(ReviewRunRecord {
+                    review_channel: self.get_review_channel(&task_id)?,
                     id,
                     task_id,
                     candidate_oid,
@@ -5224,7 +5303,7 @@ fn check_schema_version(conn: &Connection) -> Result<(), StoreError> {
             [],
             |r| r.get(0),
         )?;
-        if version > 10 {
+        if version > 11 {
             return Err(StoreError::FutureSchema(version));
         }
     }
@@ -5281,6 +5360,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
                 include_str!("../../migrations/0009_failure_taxonomy.sql"),
             ),
             (10, "0010_effort_by_kind", MIGRATION_0010),
+            (11, "0011_second_review_channel", MIGRATION_0011),
         ] {
             let applied: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?1)",

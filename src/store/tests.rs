@@ -752,7 +752,7 @@ fn v8_migration_backfills_failure_summaries() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
     assert_eq!(store.get_task("t_old").unwrap().reason_code, "timeout");
     assert_eq!(
         store.get_task_reason_summary("t_old").unwrap().as_deref(),
@@ -771,6 +771,169 @@ fn v8_migration_backfills_failure_summaries() {
         )
         .unwrap();
     assert_eq!(graph_reason, "worker_crash");
+}
+
+#[test]
+fn v10_migration_adds_second_review_channel() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("v10.sqlite3");
+    let conn = Connection::open(&db_path).unwrap();
+    for (index, sql) in [
+        MIGRATION_0001,
+        MIGRATION_0002,
+        MIGRATION_0003,
+        MIGRATION_0004,
+        MIGRATION_0005,
+        MIGRATION_0006,
+        MIGRATION_0007,
+        include_str!("../../migrations/0008_review_queries.sql"),
+        include_str!("../../migrations/0009_failure_taxonomy.sql"),
+        MIGRATION_0010,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute_batch(sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations VALUES (?1, 'fixture', '')",
+            params![index + 1],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let store = Store::open(&db_path).unwrap();
+    let version: i64 = store
+        .conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let has_column: bool = store
+        .conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('review_runs') WHERE name = 'review_channel')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, 11);
+    assert!(has_column);
+    check_schema_version(&store.conn).unwrap();
+}
+
+#[tokio::test]
+async fn review_channel_reaches_receipt_terminal_event_and_ledger() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("orch.sqlite3")).unwrap();
+    let cfg = test_config(dir.path());
+    store.sync_repos(&cfg).unwrap();
+
+    let cases = [
+        ("rev-hydro", Worker::Hydrogen, Some("hydrogen")),
+        ("rev-fallback", Worker::Sol, Some("sol_fallback")),
+        ("rev-sol", Worker::Sol, Some("sol")),
+        ("rev-none", Worker::Hydrogen, None),
+    ];
+    let mut last_id = String::new();
+    for (req_id, reviewer, channel) in cases {
+        let mut brief = sample_brief("orch-pilot", "review channel");
+        brief.access = crate::domain::Access::Write;
+        let id = store
+            .enqueue_task_idempotent("dispatch", req_id, &brief, "base", TaskDefaults::default())
+            .unwrap()
+            .receipt
+            .id;
+        last_id = id.clone();
+        store
+            .record_review_run_with_channel(
+                &id,
+                "cand_01",
+                "base",
+                reviewer,
+                "pass",
+                Utc::now(),
+                None,
+                channel,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_latest_review_run(&id)
+                .unwrap()
+                .and_then(|r| r.review_channel),
+            channel.map(str::to_owned)
+        );
+        store
+            .transition_execution_state(
+                &id,
+                0,
+                ExecutionState::Canceled,
+                "user_canceled",
+                None,
+                None,
+            )
+            .unwrap();
+
+        let locked = std::sync::Mutex::new(store);
+        let receipt = crate::receipt::collect(&locked, &id, None, false)
+            .await
+            .unwrap();
+        let receipt_json: serde_json::Value = serde_json::from_str(&receipt.json).unwrap();
+        match channel {
+            Some(ch) => assert_eq!(receipt_json["second_review"]["review_channel"], ch),
+            None => assert!(receipt_json["second_review"]
+                .get("review_channel")
+                .is_none()),
+        }
+        store = locked.into_inner().unwrap();
+    }
+
+    let log = fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+    assert_eq!(log.lines().count(), cases.len());
+    for (line, (_, _, channel)) in log.lines().zip(cases) {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        match channel {
+            Some(ch) => assert_eq!(event["review_channel"], ch),
+            None => assert!(event.get("review_channel").is_none()),
+        }
+    }
+
+    let report = store
+        .ledger_report_filtered(
+            Utc::now() - chrono::Duration::hours(1),
+            Utc::now() + chrono::Duration::hours(1),
+            Some("orch-pilot"),
+            None,
+            None,
+            50,
+        )
+        .unwrap();
+    assert_eq!(report.second_review_stats.total_reviews, 4);
+    assert_eq!(
+        report.second_review_stats.by_channel,
+        BTreeMap::from([
+            ("hydrogen".to_owned(), 1),
+            ("sol".to_owned(), 1),
+            ("sol_fallback".to_owned(), 1),
+        ])
+    );
+
+    let mut oversized: Receipt = serde_json::from_str(
+        &crate::receipt::collect(&std::sync::Mutex::new(store), &last_id, None, false)
+            .await
+            .unwrap()
+            .json,
+    )
+    .unwrap();
+    if let Some(ref mut sr) = oversized.second_review {
+        sr.review_channel = Some("x".repeat(crate::domain::RECEIPT_MAX_BYTES));
+    }
+    let bounded = oversized
+        .to_bounded_json(crate::domain::RECEIPT_MAX_BYTES - 1)
+        .unwrap();
+    assert!(!bounded.contains("\"review_channel\""));
 }
 
 #[test]
@@ -813,7 +976,7 @@ fn v9_migration_adds_effort_source() {
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info('attempts') WHERE name = 'effort_source')",
         [], |r| r.get(0),
     ).unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
     assert!(has_column);
 }
 
