@@ -101,10 +101,38 @@ pub async fn promote(
         return Err(err.into());
     }
 
+    let timeout = Duration::from_secs(config.runtime.validator_timeout_s);
+    if let Err(err) = normalize_worktree_index(&wt_path, timeout).await {
+        git::remove_detached_worktree(&repo.root, &wt_path).await;
+        return Err(err);
+    }
+
     let result = run_promote_checks_and_advance(&config, &repo, &wt_path, &mut outcome).await;
     git::remove_detached_worktree(&repo.root, &wt_path).await;
     result?;
     Ok(outcome)
+}
+
+async fn normalize_worktree_index(wt_path: &Path, timeout: Duration) -> Result<(), PromoteError> {
+    let mut spec = CommandSpec::new(
+        "git",
+        vec!["status".to_owned(), "--porcelain".to_owned()],
+        wt_path,
+    );
+    spec.env
+        .insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
+    let out = run_command_in_job(spec, timeout, CancellationToken::new()).await?;
+    if !out.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let detail = if stderr.is_empty() { stdout } else { stderr };
+        return Err(GitError::CommandFailed {
+            args: "status --porcelain".to_owned(),
+            detail,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 async fn run_promote_checks_and_advance(
@@ -616,6 +644,82 @@ mod tests {
             Some("fail")
         );
         assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), base_oid);
+        assert_no_promote_worktrees(dir.path());
+    }
+
+    fn write_git_clean_stub(dir: &Path, name: &str, dirty_first: bool) -> std::path::PathBuf {
+        #[cfg(windows)]
+        {
+            let path = dir.join(format!("{name}.cmd"));
+            let mutate = if dirty_first {
+                "echo dirty>>README.md\r\n"
+            } else {
+                ""
+            };
+            let script = format!(
+                "@echo off\r\n{mutate}for /f \"delims=\" %%i in ('git status --porcelain') do exit /b 1\r\nexit /b 0\r\n"
+            );
+            fs::write(&path, script).unwrap();
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(format!("{name}.sh"));
+            let mutate = if dirty_first {
+                "echo dirty >> README.md\n"
+            } else {
+                ""
+            };
+            let script = format!(
+                "#!/bin/sh\n{mutate}if [ -n \"$(git status --porcelain)\" ]; then exit 1; fi\nexit 0\n"
+            );
+            fs::write(&path, script).unwrap();
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+            path
+        }
+    }
+
+    #[tokio::test]
+    async fn promote_normalizes_autocrlf_worktree_index_and_still_rejects_real_dirt() {
+        let dir = tempdir().unwrap();
+        let (repo, _) = setup_repo(dir.path());
+        git_cmd(&repo, &["config", "core.autocrlf", "true"]);
+        let base_oid = git_cmd(&repo, &["rev-parse", "refs/heads/main"]);
+        git_cmd(&repo, &["checkout", "--detach", "HEAD"]);
+        fs::write(repo.join("README.md"), "candidate\r\n").unwrap();
+        git_cmd(&repo, &["add", "README.md"]);
+        git_cmd(&repo, &["commit", "-m", "candidate"]);
+        let target_oid = git_cmd(&repo, &["rev-parse", "HEAD"]);
+        git_cmd(
+            &repo,
+            &["update-ref", "refs/heads/orch/integration", &target_oid],
+        );
+
+        let chk_ok = write_stub_script(dir.path(), "chk_ok", 0);
+        let tj_dirty = write_git_clean_stub(dir.path(), "tj_dirty", true);
+        let cfg_dirty = write_promote_config(dir.path(), &repo, &tj_dirty, &chk_ok);
+        let out_dirty = promote(&cfg_dirty, "pilot", Uuid::new_v4()).await.unwrap();
+        assert!(!out_dirty.promoted);
+        assert_eq!(out_dirty.reason, "checks_failed");
+        assert_eq!(
+            out_dirty.checks.get("tracejit").map(String::as_str),
+            Some("fail")
+        );
+        assert_eq!(git_cmd(&repo, &["rev-parse", "refs/heads/main"]), base_oid);
+        assert_no_promote_worktrees(dir.path());
+
+        let tj_clean = write_git_clean_stub(dir.path(), "tj_clean", false);
+        let cfg_clean = write_promote_config(dir.path(), &repo, &tj_clean, &chk_ok);
+        let out_clean = promote(&cfg_clean, "pilot", Uuid::new_v4()).await.unwrap();
+        assert!(out_clean.promoted);
+        assert_eq!(out_clean.reason, "promoted");
+        assert_eq!(
+            git_cmd(&repo, &["rev-parse", "refs/heads/main"]),
+            target_oid
+        );
         assert_no_promote_worktrees(dir.path());
     }
 }
