@@ -126,7 +126,7 @@ pub(crate) async fn ensure_direct_ref(root: &Path, reference: &str) -> Result<()
     }
 }
 
-pub(super) async fn update_ref_cas(
+pub(crate) async fn update_ref_cas(
     root: &Path,
     reference: &str,
     new_oid: &str,

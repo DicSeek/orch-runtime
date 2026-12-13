@@ -489,12 +489,12 @@ async fn run_promote(
         Ok(uuid) => uuid,
         Err(err) => return stderr_error(err.code(), err),
     };
-    match promote::preflight(&config_path, &repo_id, uuid).await {
+    match promote::promote(&config_path, &repo_id, uuid).await {
         Ok(outcome) => {
             let line = if as_json {
                 serde_json::to_string(&outcome).expect("serialize promote outcome")
             } else {
-                format!(
+                let mut text = format!(
                     "{} reason={} promoted={} primary={} target={} checked_out={}",
                     outcome.repo_id,
                     outcome.reason,
@@ -502,12 +502,25 @@ async fn run_promote(
                     outcome.primary_oid,
                     outcome.target_oid,
                     outcome.primary_checked_out
-                )
+                );
+                if !outcome.checks.is_empty() {
+                    let summary = outcome
+                        .checks
+                        .iter()
+                        .map(|(k, v)| format!("{k}:{v}"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    text.push_str(&format!(" checks={summary}"));
+                }
+                if let Some(cmd) = &outcome.manual_command {
+                    text.push_str(&format!(" manual_command={cmd:?}"));
+                }
+                text
             };
-            let exit = if outcome.reason == "diverged_primary" {
-                CliExitCode::Failed
-            } else {
+            let exit = if matches!(outcome.reason, "already_up_to_date" | "promoted") {
                 CliExitCode::Ready
+            } else {
+                CliExitCode::Failed
             };
             write_result(exit, &line)
         }

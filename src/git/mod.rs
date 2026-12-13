@@ -26,9 +26,9 @@ pub(crate) use phase2::ensure_direct_ref;
 pub use phase2::INTEGRATION_REF;
 pub(crate) use phase2::{
     align_baseline, commit_is_ancestor, committed_diff, identify_repo, inspect_repo, is_adhoc_ref,
-    seed_adhoc_ref, verify_whitespace, ZERO_OID,
+    seed_adhoc_ref, update_ref_cas, verify_whitespace, ZERO_OID,
 };
-use phase2::{git_output, run_git_exact, update_ref_cas};
+use phase2::{git_output, run_git_exact};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const ORCH_GIT_AUTHOR_NAME: &str = "OrchRuntime";
@@ -223,6 +223,57 @@ pub async fn git_add_task_worktree(
     .await?;
 
     Ok((branch_name, worktree_path))
+}
+
+pub(crate) async fn add_detached_worktree(
+    repo_root: &Path,
+    worktree_path: &Path,
+    oid: &str,
+) -> Result<(), GitError> {
+    if !is_valid_oid(oid) {
+        return Err(GitError::InvalidOid(oid.to_owned()));
+    }
+    if let Some(parent) = worktree_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    run_git(
+        repo_root,
+        vec![
+            "worktree".to_owned(),
+            "add".to_owned(),
+            "--detach".to_owned(),
+            worktree_path.to_string_lossy().into_owned(),
+            oid.to_owned(),
+        ],
+        false,
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn remove_detached_worktree(repo_root: &Path, worktree_path: &Path) {
+    if worktree_path.exists() {
+        let _ = run_git(
+            repo_root,
+            vec![
+                "worktree".to_owned(),
+                "remove".to_owned(),
+                "--force".to_owned(),
+                worktree_path.to_string_lossy().into_owned(),
+            ],
+            false,
+        )
+        .await;
+    }
+    if worktree_path.exists() {
+        let _ = fs::remove_dir_all(worktree_path);
+    }
+    let _ = run_git(
+        repo_root,
+        vec!["worktree".to_owned(), "prune".to_owned()],
+        false,
+    )
+    .await;
 }
 
 pub async fn create_task_worktree(
