@@ -631,7 +631,7 @@ mod win32 {
         spec: &CommandSpec,
         job: &JobGuard,
         activity: Option<Arc<Mutex<Instant>>>,
-        observe_stdout: impl FnMut(&[u8]) + Send + 'static,
+        observe_stdout: impl FnMut(&[u8]) -> bool + Send + 'static,
     ) -> Result<SpawnedProcess, PlatformError> {
         let program_str = spec.program.to_string_lossy();
         if program_str.trim().is_empty() || program_str.contains('\0') {
@@ -756,7 +756,7 @@ mod win32 {
         });
 
         let max_out = spec.max_output_bytes;
-        let stdout_activity = activity.clone();
+        let stdout_activity = activity;
         let stdout_thread = std::thread::spawn(move || {
             read_bounded(
                 fs::File::from(stdout_read.0),
@@ -766,12 +766,7 @@ mod win32 {
             )
         });
         let stderr_thread = std::thread::spawn(move || {
-            read_bounded(
-                fs::File::from(stderr_read.0),
-                max_out,
-                activity.as_deref(),
-                |_| {},
-            )
+            read_bounded(fs::File::from(stderr_read.0), max_out, None, |_| false)
         });
 
         Ok(SpawnedProcess {
@@ -787,7 +782,7 @@ mod win32 {
         wall_timeout: Duration,
         idle_timeout: Option<Duration>,
         cancel_token: CancellationToken,
-        observe_stdout: impl FnMut(&[u8]) + Send + 'static,
+        observe_stdout: impl FnMut(&[u8]) -> bool + Send + 'static,
     ) -> Result<CommandOutput, PlatformError> {
         let (wall_timeout, cancel_token) = operation_limits(wall_timeout, cancel_token);
         if wall_timeout.is_zero() || cancel_token.is_cancelled() {
@@ -990,7 +985,7 @@ mod win32 {
         mut file: fs::File,
         max_bytes: usize,
         activity: Option<&Mutex<Instant>>,
-        mut observe: impl FnMut(&[u8]),
+        mut observe: impl FnMut(&[u8]) -> bool,
     ) -> (Vec<u8>, bool) {
         let mut out = Vec::new();
         let mut truncated = false;
@@ -999,10 +994,12 @@ mod win32 {
             match file.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if let Some(activity) = activity {
-                        *activity.lock().expect("command activity lock") = Instant::now();
+                    let made_progress = observe(&buf[..n]);
+                    if made_progress {
+                        if let Some(activity) = activity {
+                            *activity.lock().expect("command activity lock") = Instant::now();
+                        }
                     }
-                    observe(&buf[..n]);
                     if out.len() < max_bytes {
                         let take = (max_bytes - out.len()).min(n);
                         out.extend_from_slice(&buf[..take]);
@@ -1202,7 +1199,7 @@ mod non_win {
         _wall_timeout: Duration,
         _idle_timeout: Option<Duration>,
         _cancel_token: CancellationToken,
-        _observe_stdout: impl FnMut(&[u8]) + Send + 'static,
+        _observe_stdout: impl FnMut(&[u8]) -> bool + Send + 'static,
     ) -> Result<CommandOutput, PlatformError> {
         Err(PlatformError::InvalidArgument(
             "run_command_in_job is only implemented on Windows".to_owned(),
@@ -1236,5 +1233,41 @@ pub async fn run_command_in_job(
     timeout: Duration,
     cancel_token: CancellationToken,
 ) -> Result<CommandOutput, PlatformError> {
-    run_command_with_timeouts_in_job(spec, timeout, None, cancel_token, |_| {}).await
+    run_command_with_timeouts_in_job(spec, timeout, None, cancel_token, |_| false).await
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stderr_and_non_progress_stdout_do_not_reset_idle_timeout() {
+        let script = "for ($i = 0; $i -lt 30; $i++) { [Console]::Error.WriteLine('reconnect'); [Console]::Out.WriteLine('noise'); Start-Sleep -Milliseconds 100 }";
+        let spec = CommandSpec {
+            program: PathBuf::from("powershell"),
+            args: vec![
+                "-NoProfile".to_owned(),
+                "-NonInteractive".to_owned(),
+                "-Command".to_owned(),
+                script.to_owned(),
+            ],
+            cwd: std::env::current_dir().expect("cwd"),
+            env: BTreeMap::new(),
+            env_allowlist: None,
+            stdin_bytes: None,
+            max_output_bytes: 64 * 1024,
+            batch_invocation: None,
+        };
+        let output = run_command_with_timeouts_in_job(
+            spec,
+            Duration::from_secs(5),
+            Some(Duration::from_millis(350)),
+            CancellationToken::new(),
+            |_| false,
+        )
+        .await
+        .expect("run command");
+        assert_eq!(output.timeout_kind, Some(CommandTimeout::Idle));
+        assert!(output.timed_out);
+    }
 }

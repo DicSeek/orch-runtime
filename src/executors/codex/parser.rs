@@ -48,13 +48,17 @@ pub(super) struct CodexOutputParser {
 }
 
 impl CodexOutputParser {
-    pub fn push(&mut self, mut chunk: &[u8]) {
+    pub fn push(&mut self, mut chunk: &[u8]) -> bool {
+        let mut progress = false;
         while let Some(end) = chunk.iter().position(|&byte| byte == b'\n') {
             self.push_line_bytes(&chunk[..end]);
-            self.end_line();
+            if self.end_line() {
+                progress = true;
+            }
             chunk = &chunk[end + 1..];
         }
         self.push_line_bytes(chunk);
+        progress
     }
 
     fn push_line_bytes(&mut self, bytes: &[u8]) {
@@ -68,17 +72,22 @@ impl CodexOutputParser {
         }
     }
 
-    fn end_line(&mut self) {
-        if !self.overlong_line {
+    fn end_line(&mut self) -> bool {
+        let progress = if !self.overlong_line {
             if let Ok(val) = serde_json::from_slice::<Value>(&self.line) {
-                self.parse_event(&val);
+                self.parse_event(&val)
+            } else {
+                false
             }
-        }
+        } else {
+            false
+        };
         self.line.clear();
         self.overlong_line = false;
+        progress
     }
 
-    fn parse_event(&mut self, val: &Value) {
+    fn parse_event(&mut self, val: &Value) -> bool {
         if self.session_id.is_none() {
             self.session_id = extract_session_id(val);
         }
@@ -99,10 +108,12 @@ impl CodexOutputParser {
                 if let Some(msg) = extract_message_text(val) {
                     self.agent_message = Some(msg);
                 }
+                true
             }
             "turn.failed" | "error" => {
                 self.saw_turn_failed = true;
                 self.record_error(val);
+                false
             }
             "item.completed" => {
                 if let Some(item) = val.get("item") {
@@ -111,17 +122,25 @@ impl CodexOutputParser {
                         if let Some(msg) = extract_message_text(item) {
                             self.agent_message = Some(msg);
                         }
+                        true
                     } else if item_type == "error" {
                         self.record_error(item);
+                        false
+                    } else {
+                        true
                     }
+                } else {
+                    false
                 }
             }
             "message" | "response.completed" => {
                 if let Some(msg) = extract_message_text(val) {
                     self.agent_message = Some(msg);
                 }
+                true
             }
-            _ => {}
+            "" => false,
+            _ => true,
         }
     }
 
@@ -380,4 +399,23 @@ fn extract_retry_after_seconds(lower: &str) -> Option<u64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CodexOutputParser;
+
+    #[test]
+    fn push_counts_only_non_error_typed_events_as_progress() {
+        let mut parser = CodexOutputParser::default();
+        assert!(!parser.push(b"Reconnecting... 1/5\n"));
+        assert!(!parser.push(br#"{"type":"error","message":"connection refused"}"#));
+        assert!(!parser.push(b"\n"));
+        assert!(!parser.push(b"{\"type\":\"turn.failed\",\"error\":{\"message\":\"down\"}}\n"));
+        assert!(!parser.push(
+            b"{\"type\":\"item.completed\",\"item\":{\"type\":\"error\",\"message\":\"retry\"}}\n"
+        ));
+        assert!(parser.push(b"{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}\n"));
+        assert!(parser.push(b"{\"type\":\"turn.completed\"}\n"));
+    }
 }

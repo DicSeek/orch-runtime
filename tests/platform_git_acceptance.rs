@@ -304,7 +304,7 @@ async fn test_1_win32_job_object_kills_grandchild_tree_on_cancel_and_timeout() {
             wall,
             idle,
             CancellationToken::new(),
-            |_| {},
+            |_| false,
         )
         .await
         .unwrap();
@@ -328,11 +328,14 @@ async fn test_1_win32_job_object_kills_grandchild_tree_on_cancel_and_timeout() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn streaming_either_pipe_extends_idle_time_without_extending_wall_time() {
+async fn streaming_progress_stdout_extends_idle_while_stderr_does_not() {
     use orch_runtime::platform::{run_command_with_timeouts_in_job, CommandTimeout};
 
     let dir = tempdir().unwrap();
-    for stream in ["Out", "Error"] {
+    for (stream, expected) in [
+        ("Out", CommandTimeout::Wall),
+        ("Error", CommandTimeout::Idle),
+    ] {
         let script = format!(
             "while ($true) {{ [Console]::{stream}.WriteLine('pulse'); [Console]::{stream}.Flush(); Start-Sleep -Milliseconds 150 }}"
         );
@@ -351,11 +354,11 @@ async fn streaming_either_pipe_extends_idle_time_without_extending_wall_time() {
             Duration::from_secs(3),
             Some(Duration::from_secs(2)),
             CancellationToken::new(),
-            |_| {},
+            |_| true,
         )
         .await
         .unwrap();
-        assert_eq!(output.timeout_kind, Some(CommandTimeout::Wall), "{stream}");
+        assert_eq!(output.timeout_kind, Some(expected), "{stream}");
         let bytes = if stream == "Out" {
             output.stdout
         } else {
