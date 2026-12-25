@@ -147,6 +147,11 @@ impl Scheduler {
             let Some(review) = review.filter(|r| r.verdict == "pass") else {
                 return Ok(Some("second_review_not_passed"));
             };
+            if review.review_channel.as_deref() == Some("sol_fallback")
+                || store.latest_attempt_worker(&task.id)? == Some(review.reviewer)
+            {
+                return Ok(Some("independent_review_required"));
+            }
             if review.candidate_oid != candidate || review.input_digest != task.base_oid {
                 return Ok(Some("second_review_candidate_mismatch"));
             }

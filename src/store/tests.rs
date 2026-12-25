@@ -59,6 +59,65 @@ fn sample_brief(repo_id: &str, objective: &str) -> TaskBrief {
 }
 
 #[test]
+fn repeated_cleanup_preserves_timestamps_until_something_changes() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("orch.sqlite3")).unwrap();
+    store.sync_repos(&test_config(dir.path())).unwrap();
+    let old = "2020-01-01T00:00:00Z";
+    store.conn.execute(
+        "INSERT INTO tasks (id, repo_id, brief_json, base_oid, execution_state, finalize_state,
+                            cleanup_state, reason_code, created_at, updated_at)
+         VALUES ('cleanup', 'orch-pilot', ?1, 'base', 'ready', 'merged', 'cleanup_pending', 'merged', ?2, ?2)",
+        params![serde_json::to_string(&sample_brief("orch-pilot", "cleanup")).unwrap(), old],
+    ).unwrap();
+    store
+        .register_worktree("cleanup", "orch-pilot", "branch", dir.path(), "base")
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE worktrees SET cleanup_state='cleanup_pending', updated_at=?1",
+            [old],
+        )
+        .unwrap();
+    let times = |s: &Store| -> (String, String, bool) {
+        s.conn
+            .query_row(
+                "SELECT t.updated_at, w.updated_at, w.write_locked FROM tasks t
+                          JOIN worktrees w ON w.task_id = t.id WHERE t.id = 'cleanup'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    };
+    for head in [None, Some("base")] {
+        store
+            .update_worktree_cleanup("cleanup", CleanupState::CleanupPending, head)
+            .unwrap();
+        store
+            .record_task_cleanup("cleanup", CleanupState::CleanupPending)
+            .unwrap();
+        assert_eq!(times(&store), (old.to_owned(), old.to_owned(), true));
+    }
+    store
+        .update_worktree_cleanup("cleanup", CleanupState::CleanupPending, Some("new"))
+        .unwrap();
+    assert_ne!(times(&store).1, old);
+    store
+        .update_worktree_cleanup("cleanup", CleanupState::Removed, None)
+        .unwrap();
+    store
+        .record_task_cleanup("cleanup", CleanupState::Removed)
+        .unwrap();
+    let (task_time, _, locked) = times(&store);
+    assert_ne!(task_time, old);
+    assert!(!locked);
+    let wt = store.get_task_worktree("cleanup").unwrap().unwrap();
+    assert_eq!(wt.head_oid.as_deref(), Some("new"));
+    assert_eq!(wt.cleanup_state, CleanupState::Removed);
+}
+
+#[test]
 fn idempotent_enqueue_replays_same_payload_and_rejects_conflict() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("orch.sqlite3");
@@ -615,7 +674,9 @@ fn startup_recovery_exports_orphaned_validation_duration_once() {
         .unwrap();
     let validator = &report.by_channel["validator"];
     assert_eq!(validator.total, 2);
-    assert_eq!(validator.total_duration_ms, 25_000);
+    assert_eq!(validator.total_duration_ms, 0);
+    assert_eq!(validator.avg_duration_ms, None);
+    assert_eq!(report.stage_duration_ms["recovery_gap"], 25_000);
     assert_eq!(validator.failure_classes["runtime_interrupted"], 2);
     assert_eq!(validator.usage_known_count, 0);
 
@@ -631,7 +692,10 @@ fn startup_recovery_exports_orphaned_validation_duration_once() {
             .find(|event| event["task_id"].as_str() == Some(task_id))
             .unwrap();
         assert_eq!(event["outcome"], outcome);
-        assert_eq!(event["duration_ms"], 12_531);
+        assert_eq!(event["duration_ms"], 31);
+        assert_eq!(event["timing_ms"]["recovery_gap"], 12_500);
+        assert_eq!(event["timing_ms"]["execute"], 31);
+        assert_eq!(event["timing_ms"]["verify"], 0);
         assert_eq!(event["checks"], serde_json::json!({}));
         assert_eq!(
             event["usage"],
@@ -1222,6 +1286,50 @@ fn phase1_migration_preserves_existing_usage_and_reconciles_terminal_events() {
             "reasoning_tokens": null
         })
     );
+}
+
+#[test]
+fn report_separates_admission_failures_from_worker_attempts() {
+    let dir = tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("orch.sqlite3")).unwrap();
+    let now = Utc::now();
+    for (channel, stage, outcome, ms) in [
+        ("hydrogen", "review", "blocked", 0),
+        ("scheduler", "review_queue", "blocked", 200),
+        ("scheduler", "review_queue", "timed_out", 300),
+        ("sol", "execute", "success", 100),
+    ] {
+        store
+            .record_ledger_entry(&NewLedgerEntry {
+                object_type: "task".into(),
+                object_id: "sample".into(),
+                repo_id: "orch-pilot".into(),
+                occurred_at: now,
+                channel: channel.into(),
+                stage: stage.into(),
+                outcome: outcome.into(),
+                failure_class: (outcome == "blocked").then_some(FailureClass::PaymentRequired402),
+                duration_ms: ms,
+                input_tokens: (stage == "execute").then_some(10),
+                cached_input_tokens: None,
+                output_tokens: None,
+                reasoning_tokens: None,
+                cost_usd: None,
+            })
+            .unwrap();
+    }
+    let report = store
+        .ledger_report(now - Duration::seconds(1), now + Duration::seconds(1))
+        .unwrap();
+    assert_eq!(report.total_entries, 4);
+    assert_eq!(report.stage_duration_ms["review_queue"], 500);
+    assert_eq!(report.blocked_by_channel["hydrogen"], 1);
+    assert_eq!(report.blocked_by_channel["scheduler"], 1);
+    assert_eq!(report.queue_timeouts["review_queue"], 1);
+    assert!(!report.by_channel.contains_key("hydrogen"));
+    assert_eq!(report.by_channel["scheduler"].total_duration_ms, 0);
+    assert!(report.failure_classes.is_empty());
+    assert_eq!(report.usage_coverage.total_attempts, 1);
 }
 
 #[test]

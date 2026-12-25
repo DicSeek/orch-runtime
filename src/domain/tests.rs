@@ -17,6 +17,7 @@ fn failure_taxonomy_maps_known_causes() {
         ("wall_timeout", "timeout"),
         ("disconnected", "disconnected"),
         ("rate_limited_429", "rate_limited"),
+        ("payment_required_402", "payment_required_402"),
         ("circuit_open", "breaker_open"),
         ("execution_error", "worker_crash"),
         ("runtime_interrupted", "runtime_interrupted"),
@@ -246,6 +247,7 @@ fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
         finalize_state: FinalizeState::Pending,
         reason_code: "checks_failed".to_owned(),
         reason_summary: Some("s".repeat(200)),
+        recommended_action: None,
         event_seq: 42,
         acceptance: Acceptance::Fail,
         decision_token: Some("dec_01".to_owned()),
@@ -272,6 +274,7 @@ fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
             net_lines: 35,
         }),
         second_review: Some(ReviewSummary {
+            assurance: Some("independent".into()),
             status: "pass".to_owned(),
             worker: Some(Worker::Hydrogen),
             trigger: Some("files_gte_3".to_owned()),
@@ -288,7 +291,7 @@ fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
     assert_eq!(parsed.reason_summary, receipt.reason_summary);
     let bounded = receipt.to_bounded_json(RECEIPT_MAX_BYTES).unwrap();
     assert!(bounded.len() <= RECEIPT_MAX_BYTES);
-    assert!(!bounded.contains("\"reason_summary\""));
+    assert!(bounded.contains("\"reason_summary\""));
     let parsed: Receipt = serde_json::from_str(&bounded).unwrap();
     assert!(parsed.truncated);
     assert_eq!(parsed.id, "t_01");
@@ -311,6 +314,7 @@ fn receipt_bounded_json_keeps_or_drops_api_signal_by_budget() {
         finalize_state: FinalizeState::Pending,
         reason_code: "checks_passed".to_owned(),
         reason_summary: Some("s".repeat(RECEIPT_MAX_BYTES)),
+        recommended_action: None,
         event_seq: 1,
         acceptance: Acceptance::Pass,
         decision_token: Some("dec_api".to_owned()),

@@ -419,6 +419,12 @@ pub struct TokenFieldCoverage {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LedgerReport {
+    #[serde(default)]
+    pub stage_duration_ms: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub blocked_by_channel: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub queue_timeouts: BTreeMap<String, u64>,
     pub from_utc: DateTime<Utc>,
     pub to_utc: DateTime<Utc>,
     pub total_entries: u64,
@@ -781,6 +787,7 @@ impl Store {
             finalize_state: FinalizeState::Pending,
             reason_code: "queued".to_owned(),
             reason_summary: None,
+            recommended_action: None,
             event_seq,
             acceptance: Acceptance::NotRun,
             decision_token: None,
@@ -1414,15 +1421,17 @@ impl Store {
             }
         );
         let mut page_stmt = self.conn.prepare(&format!(
-            "SELECT seq, occurred_at, object_type, object_id, repo_id, channel, stage, outcome, failure_class, duration_ms, input_tokens, output_tokens, cost_usd
+            "SELECT seq, occurred_at, object_type, object_id, repo_id, channel, stage, outcome, failure_class, duration_ms, input_tokens, output_tokens, cost_usd, cached_input_tokens, reasoning_tokens
              FROM ledger_entries WHERE occurred_at >= ?1 AND occurred_at <= ?2
              {filters} AND seq <= ?5
              AND (occurred_at > ?6 OR (occurred_at = ?6 AND seq > ?7))
              ORDER BY occurred_at, seq LIMIT ?8"))?;
         let mut entries = page_stmt.query_map(params![from, to, repo_id, channel, snapshot_seq, after_time, after_seq, limit + 1], |r| {
+            let stage = ledger_stage(r.get_ref(6)?.as_str()?, r.get::<_, Option<String>>(8)?.as_deref());
             Ok(serde_json::json!({"seq": r.get::<_, u64>(0)?, "occurred_at": r.get::<_, String>(1)?,
                 "object_type": r.get::<_, String>(2)?, "object_id": r.get::<_, String>(3)?, "repo_id": r.get::<_, String>(4)?,
-                "channel": r.get::<_, String>(5)?, "stage": r.get::<_, String>(6)?, "outcome": r.get::<_, String>(7)?,
+                "channel": r.get::<_, String>(5)?, "stage": stage, "outcome": r.get::<_, String>(7)?,
+                "cached_input_tokens": r.get::<_, Option<u64>>(13)?, "reasoning_tokens": r.get::<_, Option<u64>>(14)?,
                 "failure_class": r.get::<_, Option<String>>(8)?, "duration_ms": r.get::<_, u64>(9)?,
                 "input_tokens": r.get::<_, Option<u64>>(10)?, "output_tokens": r.get::<_, Option<u64>>(11)?, "cost_usd": r.get::<_, Option<f64>>(12)?}))
         })?.collect::<Result<Vec<_>, _>>()?;
@@ -1440,7 +1449,7 @@ impl Store {
         };
         let mut stmt = self.conn.prepare(&format!(
             "SELECT occurred_at, channel, outcome, failure_class, duration_ms,
-                    input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, cost_usd
+                    input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, cost_usd, stage
              FROM ledger_entries WHERE occurred_at >= ?1 AND occurred_at <= ?2 {filters} AND seq <= ?5",
         ))?;
         let rows = stmt.query_map(params![from, to, repo_id, channel, snapshot_seq], |r| {
@@ -1451,6 +1460,7 @@ impl Store {
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, i64>(4)?,
                 read_ledger_usage(r, 5)?,
+                r.get::<_, String>(10)?,
             ))
         })?;
 
@@ -1473,9 +1483,14 @@ impl Store {
         let mut usage_coverage = UsageCoverageStats::default();
         let mut field_counts = [0_u64; 4];
         let mut worker_usage = WorkerUsage::default();
+        let mut stage_duration_ms: BTreeMap<String, u64> = BTreeMap::new();
+        let mut blocked_by_channel = BTreeMap::new();
+        let mut queue_timeouts = BTreeMap::new();
+        let mut exec_latencies = Vec::new();
 
         for row in rows {
-            let (occurred_str, channel, outcome, failure_class, duration_ms_raw, usage) = row?;
+            let (occurred_str, channel, outcome, failure_class, duration_ms_raw, usage, raw_stage) =
+                row?;
             let occurred = parse_utc(&occurred_str, "ledger_entries.occurred_at")?;
             if occurred < from_utc || occurred > to_utc {
                 continue;
@@ -1483,6 +1498,19 @@ impl Store {
 
             total_entries += 1;
             let duration_ms = u64::try_from(duration_ms_raw).unwrap_or(0);
+            let stage = ledger_stage(&raw_stage, failure_class.as_deref());
+            let total = stage_duration_ms.entry(stage.to_owned()).or_default();
+            *total = total.saturating_add(duration_ms);
+            if outcome == "blocked" {
+                *blocked_by_channel.entry(channel).or_default() += 1;
+                continue;
+            }
+            if matches!(stage, "execute_queue" | "review_queue") && outcome == "timed_out" {
+                *queue_timeouts.entry(stage.to_owned()).or_default() += 1;
+            }
+            if stage == "execute" && matches!(channel.as_str(), "sol" | "hydrogen") {
+                exec_latencies.push(duration_ms);
+            }
             let has_usage = usage.is_known();
             if matches!(channel.as_str(), "sol" | "hydrogen") {
                 usage_coverage.total_attempts += 1;
@@ -1507,8 +1535,10 @@ impl Store {
                 *acc.failure_classes.entry(fc.clone()).or_insert(0) += 1;
                 *global_failures.entry(fc).or_insert(0) += 1;
             }
-            acc.durations.push(duration_ms);
-            acc.total_duration_ms = acc.total_duration_ms.saturating_add(duration_ms);
+            if !is_wait_stage(stage) {
+                acc.durations.push(duration_ms);
+                acc.total_duration_ms = acc.total_duration_ms.saturating_add(duration_ms);
+            }
             if has_usage {
                 acc.usage_known_count += 1;
             }
@@ -1519,8 +1549,8 @@ impl Store {
             .into_iter()
             .map(|(ch, mut acc)| {
                 acc.durations.sort_unstable();
-                let avg_duration_ms = if acc.total > 0 {
-                    Some(acc.total_duration_ms as f64 / acc.total as f64)
+                let avg_duration_ms = if !acc.durations.is_empty() {
+                    Some(acc.total_duration_ms as f64 / acc.durations.len() as f64)
                 } else {
                     None
                 };
@@ -1623,13 +1653,12 @@ impl Store {
         }
 
         let mut queue_latencies: Vec<u64> = Vec::new();
-        let mut exec_latencies: Vec<u64> = Vec::new();
         let mut sol_attempts = 0u64;
         let mut task_worker_attempts: BTreeMap<String, (Option<u32>, Option<u32>)> =
             BTreeMap::new();
         {
             let mut att_stmt = self.conn.prepare(
-                "SELECT a.task_id, a.attempt_no, a.worker, a.stage, a.started_at, a.ended_at, t.created_at
+                "SELECT a.task_id, a.attempt_no, a.worker, a.stage, a.started_at, t.created_at, a.reason_code
                  FROM attempts a
                  JOIN tasks t ON t.id = a.task_id
                  WHERE a.started_at >= ?1 AND a.started_at <= ?2 AND (?3 IS NULL OR t.repo_id = ?3)
@@ -1642,13 +1671,12 @@ impl Store {
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
                 ))
             })?;
             for row in att_rows {
-                let (task_id, attempt_no, worker, stage, started_str, ended_opt, created_str) =
-                    row?;
+                let (task_id, attempt_no, worker, stage, started_str, created_str, reason) = row?;
                 let started_at = parse_utc(&started_str, "attempts.started_at")?;
                 if started_at < from_utc || started_at > to_utc {
                     continue;
@@ -1658,12 +1686,12 @@ impl Store {
                     let q_ms = (started_at - created_at).num_milliseconds().max(0) as u64;
                     queue_latencies.push(q_ms);
                 }
-                if let Some(ended_str) = ended_opt {
-                    let ended_at = parse_utc(&ended_str, "attempts.ended_at")?;
-                    let e_ms = (ended_at - started_at).num_milliseconds().max(0) as u64;
-                    exec_latencies.push(e_ms);
-                }
-                if stage == "execute" {
+                if stage == "execute"
+                    && !matches!(
+                        reason.as_deref(),
+                        Some("circuit_open" | "payment_circuit_open" | "channel_queue_timeout")
+                    )
+                {
                     let entry = task_worker_attempts.entry(task_id).or_insert((None, None));
                     if worker == "sol" {
                         sol_attempts += 1;
@@ -1768,6 +1796,9 @@ impl Store {
         }
 
         Ok(LedgerReport {
+            stage_duration_ms,
+            blocked_by_channel,
+            queue_timeouts,
             from_utc,
             to_utc,
             total_entries,
@@ -2358,7 +2389,7 @@ impl Store {
         let raw: Option<String> = self
             .conn
             .query_row(
-                "SELECT worker FROM attempts WHERE task_id = ?1 ORDER BY attempt_no DESC LIMIT 1",
+                "SELECT worker FROM attempts WHERE task_id = ?1 AND stage = 'execute' ORDER BY attempt_no DESC LIMIT 1",
                 params![task_id],
                 |r| r.get(0),
             )
@@ -2898,7 +2929,10 @@ impl Store {
                  head_oid = COALESCE(?2, head_oid),
                  write_locked = CASE WHEN ?1 = 'removed' THEN 0 ELSE write_locked END,
                  updated_at = ?3
-             WHERE task_id = ?4",
+             WHERE task_id = ?4 AND (
+                 cleanup_state <> ?1 OR (?2 IS NOT NULL AND head_oid IS NOT ?2)
+                 OR (?1 = 'removed' AND write_locked <> 0)
+             )",
             params![cleanup_state.as_str(), head_oid, now_str, task_id],
         )?;
         Ok(())
@@ -4792,6 +4826,13 @@ impl Store {
         &self,
         key: &BreakerKey,
     ) -> Result<Option<ChannelBreakerRecord>, StoreError> {
+        Self::read_breaker(&self.conn, key)
+    }
+
+    fn read_breaker(
+        conn: &Connection,
+        key: &BreakerKey,
+    ) -> Result<Option<ChannelBreakerRecord>, StoreError> {
         #[allow(clippy::type_complexity)]
         let row: Option<(
             String,
@@ -4801,8 +4842,7 @@ impl Store {
             Option<String>,
             Option<String>,
             String,
-        )> = self
-            .conn
+        )> = conn
             .query_row(
                 "SELECT state, consecutive_failures, open_until, probe_lease_owner, probe_lease_expires_at, last_failure_class, updated_at
                  FROM channel_breakers
@@ -4978,6 +5018,15 @@ impl Store {
         key: &BreakerKey,
         now_utc: DateTime<Utc>,
     ) -> Result<(), StoreError> {
+        self.record_breaker_attempt_success(key, "", now_utc)
+    }
+
+    pub fn record_breaker_attempt_success(
+        &mut self,
+        key: &BreakerKey,
+        attempt_id: &str,
+        now_utc: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
         self.ensure_writable()?;
         let now_str = format_utc(now_utc);
         self.conn.execute(
@@ -4994,8 +5043,9 @@ impl Store {
                 probe_lease_owner = NULL,
                 probe_lease_expires_at = NULL,
                 last_failure_class = NULL,
-                updated_at = excluded.updated_at",
-            params![key.channel, key.provider, key.model, now_str],
+                updated_at = excluded.updated_at
+             WHERE state = 'closed' OR (state = 'half_open' AND probe_lease_owner = ?5)",
+            params![key.channel, key.provider, key.model, now_str, attempt_id],
         )?;
         Ok(())
     }
@@ -5008,22 +5058,39 @@ impl Store {
         cfg: &BreakerConfig,
         now_utc: DateTime<Utc>,
     ) -> Result<ChannelBreakerRecord, StoreError> {
+        self.record_breaker_attempt_failure(key, "", failure_class, retry_after_s, cfg, now_utc)
+    }
+
+    pub fn record_breaker_attempt_failure(
+        &mut self,
+        key: &BreakerKey,
+        attempt_id: &str,
+        failure_class: FailureClass,
+        retry_after_s: Option<u64>,
+        cfg: &BreakerConfig,
+        now_utc: DateTime<Utc>,
+    ) -> Result<ChannelBreakerRecord, StoreError> {
         self.ensure_writable()?;
         let now_str = format_utc(now_utc);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let existing: Option<(String, u32)> = tx
-            .query_row(
-                "SELECT state, consecutive_failures
-                 FROM channel_breakers
-                 WHERE channel = ?1 AND provider = ?2 AND model = ?3",
-                params![key.channel, key.provider, key.model],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let (prev_state, prev_failures) = existing.unwrap_or_else(|| ("closed".to_owned(), 0));
+        // Completions from already running requests must not clear a cooldown
+        // or steal a newer probe. A billing rejection outranks a transient fault.
+        let existing = Self::read_breaker(&tx, key)?;
+        if let Some(b) = existing.as_ref() {
+            if (b.state == "open"
+                && (failure_class != FailureClass::PaymentRequired402
+                    || b.last_failure_class == Some(FailureClass::PaymentRequired402)))
+                || (b.state == "half_open" && b.probe_lease_owner.as_deref() != Some(attempt_id))
+            {
+                return Ok(existing.expect("existing breaker"));
+            }
+        }
+        let (prev_state, prev_failures) = existing
+            .map(|b| (b.state, b.consecutive_failures))
+            .unwrap_or_else(|| ("closed".to_owned(), 0));
         let next_failures = prev_failures.saturating_add(1);
 
         let (next_state, open_until) = match failure_class {
@@ -5033,7 +5100,9 @@ impl Store {
                 ("open", Some(now_utc + delta))
             }
             FailureClass::RateLimited429 => {
-                let secs = retry_after_s.unwrap_or(cfg.rate_limit_default_s).max(1);
+                let secs = retry_after_s
+                    .unwrap_or(cfg.rate_limit_default_s)
+                    .clamp(1, 86400);
                 let delta = TimeDelta::seconds(i64::try_from(secs).unwrap_or(60));
                 ("open", Some(now_utc + delta))
             }
@@ -5442,6 +5511,20 @@ fn insert_task_acceptance(
     Ok(())
 }
 
+// Before the timing split, recovery wrote the entire downtime as verification.
+// Normalize both formats while reading instead of rewriting historical entries.
+fn ledger_stage<'a>(stage: &'a str, failure: Option<&str>) -> &'a str {
+    if stage == "verify" && failure == Some("runtime_interrupted") {
+        "recovery_gap"
+    } else {
+        stage
+    }
+}
+
+fn is_wait_stage(stage: &str) -> bool {
+    matches!(stage, "recovery_gap" | "execute_queue" | "review_queue")
+}
+
 fn recover_interrupted_validations(
     conn: &Connection,
     now: DateTime<Utc>,
@@ -5461,17 +5544,16 @@ fn recover_interrupted_validations(
             let (task_id, repo_id, started_at) = row?;
             let started_at = parse_utc(&started_at, "tasks.validation_started_at")?;
             let duration_ms = u64::try_from((now - started_at).num_milliseconds()).unwrap_or(0);
-            insert_ledger_entry(
-                conn,
-                &NewLedgerEntry::validation(
-                    &task_id,
-                    &repo_id,
-                    now,
-                    duration_ms,
-                    "failed",
-                    Some(FailureClass::RuntimeInterrupted),
-                ),
-            )?;
+            let mut gap = NewLedgerEntry::validation(
+                &task_id,
+                &repo_id,
+                now,
+                duration_ms,
+                "failed",
+                Some(FailureClass::RuntimeInterrupted),
+            );
+            gap.stage = "recovery_gap".to_owned();
+            insert_ledger_entry(conn, &gap)?;
         }
     }
     conn.execute(

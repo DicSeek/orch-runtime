@@ -508,6 +508,7 @@ impl Store {
         tx.execute(
             "UPDATE tasks SET cleanup_state = ?2, updated_at = ?3
              WHERE id = ?1 AND cleanup_state IN ('none', 'cleanup_pending')
+               AND cleanup_state <> ?2
                AND execution_state NOT IN ('queued', 'running', 'verifying', 'reviewing')",
             params![task_id, state.as_str(), now],
         )?;

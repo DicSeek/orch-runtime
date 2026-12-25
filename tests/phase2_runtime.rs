@@ -1483,6 +1483,42 @@ fn legacy_submission_hashes_replay_without_duplicating_or_weakening_payload_chec
 }
 
 #[test]
+fn same_channel_fallback_can_pass_but_cannot_auto_merge() {
+    let fx = Fixture::new(true);
+    let before = git(&fx.repo, &["rev-parse", INTEGRATION_REF]);
+    // The Hydrogen fixture returns prose, so the ordinary review must fall back.
+    let _ = adhoc_read_fixture(&fx);
+    let worker = fx.dir.path().join("fake-codex.ps1");
+    let author = fs::read_to_string(&worker).unwrap();
+    let reviewer = r#"
+$request = [Console]::In.ReadToEnd()
+if ($request -match 'Read-only second review via sol_fallback .*?candidate_oid ([a-f0-9]+)') {
+    $review = @{verdict='pass'; candidate_oid=$Matches[1]; blockers=@()} | ConvertTo-Json -Compress
+    '{"type":"thread.started","thread_id":"fallback-session"}'
+    @{type='item.completed'; item=@{id='i2'; type='agent_message'; text=$review}} | ConvertTo-Json -Depth 4 -Compress
+    '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+    exit 0
+}
+"#;
+    fs::write(worker, format!("{reviewer}{author}")).unwrap();
+    let mut spec = brief(Some("demo"), &["local"]);
+    spec["second_review"] = json!("always");
+    let file = fx.manifest("brief.json", spec);
+    let mut cmd = fx.run("--brief-file", &file, Uuid::new_v4());
+    let (id, receipt) = parse_run(&fx.output(cmd.arg("--auto-merge-low-risk")), 0, "task_id");
+    assert_eq!(receipt["second_review"]["status"], "pass", "{receipt}");
+    assert_eq!(receipt["second_review"]["assurance"], "same_channel");
+    assert_eq!(receipt["second_review"]["review_channel"], "sol_fallback");
+    assert_eq!(
+        receipt["auto_merge_block_reason"],
+        "independent_review_required"
+    );
+    assert_eq!(receipt["finalize_state"], "pending");
+    assert_eq!(git(&fx.repo, &["rev-parse", INTEGRATION_REF]), before);
+    fx.assert_task_worktree(&id, true);
+}
+
+#[test]
 fn concurrent_run_replays_one_task_and_missing_checks_block_auto_merge() {
     let fx = Fixture::new(true);
     let file = fx.manifest("brief.json", brief(Some("demo"), &[]));
@@ -1928,6 +1964,29 @@ async fn terminal_merge_and_discard_retry_cleanup_without_ref_updates() {
             fs::remove_file(sentinel).unwrap();
             fs::remove_dir(&worktree).unwrap();
             fs::rename(partial, &worktree).unwrap();
+
+            // A nested folder that cannot be listed must defer the entire
+            // retry, including readable siblings, until a later startup.
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+            let nested = worktree.join("target").join("locked");
+            fs::create_dir_all(&nested).unwrap();
+            let busy = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&nested)
+                .unwrap();
+            let sibling = worktree.join("a-sibling.txt");
+            fs::write(&sibling, "keep").unwrap();
+            orch_runtime::git::reconcile_finalizations(&mut store, &cfg)
+                .await
+                .unwrap();
+            assert_eq!(fs::read_to_string(sibling).unwrap(), "keep");
+            assert_eq!(
+                store.get_task_record(&id).unwrap().cleanup_state,
+                CleanupState::CleanupPending
+            );
+            drop(busy);
         }
 
         let mcp = Mcp::start(&fx);
@@ -1973,6 +2032,144 @@ fn adhoc_rejects_invalid_paths_and_checks_whitespace_committed_by_worker() {
     let (_, receipt) = parse_run(&out, 10, "task_id");
     assert_eq!(receipt["checks"]["git_diff_check"], "fail");
     assert_eq!(receipt["acceptance"], "fail");
+}
+
+fn language_fixture(
+    fx: &Fixture,
+    files: &[(&str, &str)],
+    worker: &str,
+    expected: i32,
+) -> (String, Value) {
+    for (file, text) in files {
+        let path = fx.repo.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    git(&fx.repo, &["add", "."]);
+    git(&fx.repo, &["commit", "-m", "project checks"]);
+    let script = fx.dir.path().join("fake-codex.ps1");
+    let contents = fs::read_to_string(&script).unwrap();
+    fs::write(
+        &script,
+        contents.replace(
+            "[IO.File]::AppendAllText((Join-Path $PWD $file), \"change`n\")",
+            worker,
+        ),
+    )
+    .unwrap();
+    let mut submitted = brief(None, &[]);
+    submitted["repo_path"] = json!(fx.repo);
+    submitted["allowed_globs"] = json!(["**"]);
+    let file = fx.manifest("language.json", submitted);
+    let out = fx.output(
+        fx.run("--brief-file", &file, Uuid::new_v4())
+            .env("ORCH_PHASE2_TEST_SECRET", "must-not-reach-project"),
+    );
+    parse_run(&out, expected, "task_id")
+}
+
+#[test]
+fn adhoc_languages_mixed_nested_projects_rechecked_at_merge() {
+    let fx = Fixture::new(false);
+    let (id,receipt) = language_fixture(&fx, &[
+        ("py/pyproject.toml", "[project]\nname='demo'\n"),
+        ("py/module.py", "answer=41\n"),
+        ("py/tests/test_demo.py", "import os,unittest,module\nclass Test(unittest.TestCase):\n def test_answer(self):\n  self.assertEqual(module.answer,42)\n  self.assertNotIn('ORCH_PHASE2_TEST_SECRET',os.environ)\n"),
+        ("web/package.json",r#"{"scripts":{"pretest":"exit 1","test":"node test.js","lint":"node --check test.js","typecheck":"node --check test.js","build":"node --check test.js"}}"#),
+        ("web/test.js", "if (process.env.ORCH_PHASE2_TEST_SECRET || !require('fs').readFileSync('demo.ts','utf8').includes('42')) process.exit(1)\n"),
+        ("web/demo.ts", "export const answer=41;\n"),
+        ("other/package.json",r#"{"scripts":{"test":"exit 1"}}"#),
+    ],r#"[IO.File]::WriteAllText((Join-Path $PWD 'py/module.py'), 'answer=42')
+    [IO.File]::WriteAllText((Join-Path $PWD 'web/demo.ts'), 'export const answer=42;')"#,0);
+    for name in [
+        "git_diff_check",
+        "python_compile",
+        "python_unittest",
+        "npm_typecheck",
+        "npm_lint",
+        "npm_test",
+        "npm_build",
+    ] {
+        assert_eq!(receipt["checks"][name], "pass", "{receipt}");
+    }
+    fx.wait_stopped();
+    let mut mcp = Mcp::start(&fx);
+    let (err, finalized) = mcp.tool("task_finalize",json!({"id":id,"request_id":Uuid::new_v4().to_string(),"action":"merge","cleanup":"remove","decision_token":receipt["decision_token"]}));
+    assert!(!err, "{finalized}");
+    mcp.close();
+    let evidence = fs::read_dir(fx.dir.path().join("artifacts").join(&id).join("checks"))
+        .unwrap()
+        .count();
+    assert!(
+        evidence >= 12,
+        "checks were not repeated in integration worktree: {evidence}"
+    );
+}
+
+#[test]
+fn adhoc_languages_reject_syntax_failures_test_failures_and_changed_scripts() {
+    for (files,worker,check) in [
+        (vec![("package.json", "{}"),("web/package.json",r#"{"scripts":{"test":"exit 1"}}"#)],"[IO.File]::Delete((Join-Path $PWD 'web/package.json'))","project_checks"),
+        (vec![("main.py","x=1\n")],"[IO.File]::WriteAllText((Join-Path $PWD 'main.py'), 'def bad(')","python_compile"),
+        (vec![("main.py","x=1\n"),("tests/test_bad.py","import unittest\nclass Test(unittest.TestCase):\n def test_fail(self): self.fail()\n")],"[IO.File]::WriteAllText((Join-Path $PWD 'main.py'), 'x=2')","python_unittest"),
+        (vec![("main.py","x=1\n"),("tests/test_rewrite.py","import unittest,pathlib\nclass Test(unittest.TestCase):\n def test_write(self): pathlib.Path('main.py').write_text('x=3')\n")],"[IO.File]::WriteAllText((Join-Path $PWD 'main.py'), 'x=2')","candidate_consistency"),
+        (vec![("main.py","x=1\n"),("tests/test_empty.py","import unittest\n")],"[IO.File]::WriteAllText((Join-Path $PWD 'main.py'), 'x=2')","python_unittest"),
+        (vec![("demo.js","var a=1\n"),("package.json",r#"{"scripts":{"test":"node -e \"process.exit(1)\""}}"#)],"[IO.File]::WriteAllText((Join-Path $PWD 'demo.js'), 'var a=2')","npm_test"),
+        (vec![("package.json",r#"{"scripts":{"test":"node test.js"}}"#)],r#"[IO.File]::WriteAllText((Join-Path $PWD 'package.json'), '{"scripts":{"test":"echo changed"}}')"#,"project_checks"),
+    ] {
+        let fx = Fixture::new(false);
+        let (_,receipt) = language_fixture(&fx,&files,worker,10);
+        assert_eq!(receipt["acceptance"],"fail","{receipt}");
+        assert_eq!(receipt["checks"][check],"fail","{receipt}");
+    }
+}
+
+#[test]
+fn adhoc_languages_without_test_suites_are_explicit() {
+    let fx = Fixture::new(false);
+    let (_, receipt) = language_fixture(
+        &fx,
+        &[
+            ("main.py", "x=1\n"),
+            ("main.js", "var a=1\n"),
+            ("a.ts", "const b=1;\n"),
+        ],
+        r#"[IO.File]::WriteAllText((Join-Path $PWD 'main.py'), 'x=2')
+    [IO.File]::WriteAllText((Join-Path $PWD 'a.ts'), 'const b=2;')
+    [IO.File]::WriteAllText((Join-Path $PWD 'main.js'), 'var a=2')"#,
+        0,
+    );
+    assert_eq!(receipt["checks"]["python_compile"], "pass");
+    assert_eq!(receipt["checks"]["node_check"], "pass");
+    assert_eq!(receipt["checks"]["python_tests"], "not_run");
+    assert_eq!(receipt["checks"]["javascript_tests"], "not_run");
+    assert_eq!(receipt["checks"]["frontend_static_check"], "not_run");
+}
+
+#[test]
+fn adhoc_languages_pytest_detected_and_missing_runner_does_not_pass() {
+    let available = Command::new("python")
+        .args(["-B", "-c", "import pytest"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let fx = Fixture::new(false);
+    let (_, receipt) = language_fixture(
+        &fx,
+        &[
+            ("demo.py", "x=1\n"),
+            (
+                "tests/test_demo.py",
+                "from demo import x\ndef test_answer():\n assert x == 2\n",
+            ),
+        ],
+        "[IO.File]::WriteAllText((Join-Path $PWD 'demo.py'), 'x=2')",
+        if available { 0 } else { 10 },
+    );
+    assert_eq!(
+        receipt["checks"]["python_pytest"],
+        if available { "pass" } else { "fail" }
+    );
+    assert_eq!(receipt["checks"]["python_compile"], "pass");
 }
 
 #[test]

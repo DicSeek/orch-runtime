@@ -15,7 +15,8 @@ use crate::{
     config::{is_valid_effort_token, Config},
     domain::{Access, FailureClass},
     executors::{
-        build_command_spec, resolve_executable, sanitize_and_bound, MAX_SANITIZED_ARTIFACT_BYTES,
+        build_command_spec, resolve_executable, sanitize_and_bound, sanitize_diagnostic,
+        truncate_utf8, MAX_SANITIZED_ARTIFACT_BYTES,
     },
     platform::{run_command_with_timeouts_in_job, CommandTimeout},
     scheduler::{AttemptOutcome, AttemptRequest},
@@ -35,6 +36,54 @@ impl CodexExecutor {
     }
 
     pub async fn execute(&self, req: AttemptRequest) -> AttemptOutcome {
+        let task_id = req.task.id.clone();
+        let attempt = req.attempt_no;
+        let mut exit_code = None;
+        let outcome = self.execute_inner(req, &mut exit_code).await;
+        let (cause, retry) = match &outcome {
+            AttemptOutcome::ChannelFault {
+                failure_class,
+                retry_after_s,
+                ..
+            } => (failure_class.as_str(), *retry_after_s),
+            AttemptOutcome::TimedOut {
+                kind: Some(CommandTimeout::Idle),
+                ..
+            } => ("idle_timeout", None),
+            AttemptOutcome::TimedOut { .. } => ("wall_timeout", None),
+            AttemptOutcome::Canceled { .. } => ("user_canceled", None),
+            AttemptOutcome::Completed { .. } => return outcome,
+        };
+        // Never copy the provider body, session, prompt or command into this file.
+        let error = serde_json::json!({
+            "schema_version": 1, "worker":"sol", "attempt":attempt,
+            "failure_class":cause, "retry_after_s":retry, "exit_code":exit_code,
+            "action":crate::domain::failure_taxonomy::recommended_action(cause)
+                .unwrap_or(if cause == "user_canceled" {"none"} else {"inspect_sanitized_transcript"}),
+        });
+        if let Ok(mut store) = self.store.lock() {
+            let path = format!("{task_id}/codex_terminal_error_attempt_{attempt}.json");
+            if let Err(err) = publish_artifact(
+                &mut store,
+                &self.config.runtime.artifact_root,
+                &task_id,
+                None,
+                "terminal_error",
+                &path,
+                None,
+                error.to_string().as_bytes(),
+            ) {
+                tracing::error!(%task_id, error = %err, "failed to publish terminal error");
+            }
+        }
+        outcome
+    }
+
+    async fn execute_inner(
+        &self,
+        req: AttemptRequest,
+        exit_code: &mut Option<i32>,
+    ) -> AttemptOutcome {
         let sol = &self.config.workers.sol;
         if let Err(err) = sol.validate_allowlist() {
             return AttemptOutcome::ChannelFault {
@@ -92,6 +141,7 @@ impl CodexExecutor {
         };
 
         let mut spec = build_command_spec(&codex_bin, &args, &worktree);
+        spec.diagnostic_tail = true;
         spec.stdin_bytes = Some(build_codex_stdin(&req));
 
         let parser = Arc::new(Mutex::new(CodexOutputParser::default()));
@@ -125,13 +175,8 @@ impl CodexExecutor {
 
         let parser = std::mem::take(&mut *parser.lock().expect("codex JSONL parser lock"));
 
-        let combined_log = format!(
-            "=== STDOUT ===\n{}\n=== STDERR ===\n{}\n",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let sanitized_log =
-            sanitize_and_bound(&combined_log, &self.config, MAX_SANITIZED_ARTIFACT_BYTES);
+        *exit_code = output.exit_code;
+        let sanitized_log = transcript(&output.stdout, &output.stderr, &self.config);
         if let Ok(mut store) = self.store.lock() {
             let rel_path = format!(
                 "{}/codex_transcript_attempt_{}.log",
@@ -174,19 +219,6 @@ impl CodexExecutor {
             };
         }
 
-        if output.stdout_truncated || output.stderr_truncated {
-            let (_, usage) = parser.partial();
-            return AttemptOutcome::ChannelFault {
-                failure_class: FailureClass::ExecutionError,
-                detail: format!(
-                    "codex output incomplete (stdout_truncated={}, stderr_truncated={})",
-                    output.stdout_truncated, output.stderr_truncated
-                ),
-                retry_after_s: None,
-                usage,
-            };
-        }
-
         let last_msg_from_file = fs::read_to_string(&last_msg_path).ok();
         match parser.finish(
             &output.stdout,
@@ -194,6 +226,16 @@ impl CodexExecutor {
             output.exit_code,
             last_msg_from_file.as_deref(),
         ) {
+            // The parser observes the complete stream. Preserve its terminal
+            // faults, but never accept a success from incomplete capture.
+            CodexParseResult::Ok(parsed) if output.stdout_truncated || output.stderr_truncated => {
+                AttemptOutcome::ChannelFault {
+                    failure_class: FailureClass::ExecutionError,
+                    detail: "codex output incomplete (capture truncated)".to_owned(),
+                    retry_after_s: None,
+                    usage: parsed.usage,
+                }
+            }
             CodexParseResult::Ok(parsed)
                 if !is_valid_session_id(&parsed.session_id)
                     || req
@@ -228,6 +270,38 @@ impl CodexExecutor {
             },
         }
     }
+}
+
+fn transcript(stdout: &[u8], stderr: &[u8], config: &Config) -> String {
+    const HEADER: &str = "=== STDOUT ===\n";
+    const DIVIDER: &str = "\n=== STDERR ===\n";
+    let sanitize = |bytes: &[u8]| {
+        let redacted = sanitize_and_bound(&String::from_utf8_lossy(bytes), config, usize::MAX);
+        sanitize_diagnostic(&redacted, usize::MAX)
+    };
+    let out = sanitize(stdout);
+    let err = sanitize(stderr);
+    let budget = MAX_SANITIZED_ARTIFACT_BYTES - HEADER.len() - DIVIDER.len() - 1;
+    let stderr_budget = err
+        .len()
+        .min((budget / 3).max(budget.saturating_sub(out.len())));
+    let out = head_tail(&out, budget - stderr_budget);
+    let err = head_tail(&err, stderr_budget);
+    format!("{HEADER}{out}{DIVIDER}{err}\n")
+}
+
+fn head_tail(text: &str, limit: usize) -> String {
+    const GAP: &str = "\n[... transcript truncated ...]\n";
+    if text.len() <= limit || limit < GAP.len() {
+        return truncate_utf8(text, limit);
+    }
+    let remaining = limit - GAP.len();
+    let head = truncate_utf8(text, remaining / 2);
+    let mut offset = text.len() - (remaining - head.len());
+    while !text.is_char_boundary(offset) {
+        offset += 1;
+    }
+    format!("{head}{GAP}{}", &text[offset..])
 }
 
 pub fn build_codex_args(

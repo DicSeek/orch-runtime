@@ -266,6 +266,21 @@ struct FileWritingWorker;
 impl WorkerExecutor for FileWritingWorker {
     fn execute<'a>(&'a self, req: AttemptRequest) -> BoxFuture<'a, AttemptOutcome> {
         Box::pin(async move {
+            // Even with the default policy off, the Auth case exercises the
+            // independent review gate before either serialized merge.
+            if req.task.brief.kind == "review" {
+                assert_eq!(req.worker.as_str(), "hydrogen");
+                assert_eq!(req.task.brief.access, Access::Read);
+                let oid = req.task.candidate_oid.expect("frozen candidate");
+                return AttemptOutcome::Completed {
+                    session_id: format!("review_{}", req.task.id),
+                    candidate_oid: None,
+                    summary: json!({"verdict":"pass", "candidate_oid":oid, "blockers":[]})
+                        .to_string(),
+                    diff_stats: None,
+                    usage: None,
+                };
+            }
             let wt = req.worktree_path.expect("worktree_path");
             match req.task.brief.objective.as_str() {
                 "write_login" => {
@@ -427,6 +442,7 @@ async fn test_2_serialize_overlap_case_insensitive_and_rebase_after_finalize() {
         .unwrap();
     let (err_ca, val_ca) = parse_tool_text(&col_a);
     assert!(!err_ca, "collect A failed: {val_ca}");
+    assert_eq!(val_ca["second_review"]["assurance"], "independent");
     let tok_a = val_ca["decision_token"].as_str().unwrap().to_owned();
 
     let fin_a = mcp

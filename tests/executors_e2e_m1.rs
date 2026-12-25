@@ -211,6 +211,50 @@ fn codex_jsonl_parser_covers_success_faults_unknown_events_and_missing_terminal_
         }
     ));
 
+    // The last provider error has priority over previous retries and unrelated stderr.
+    for error in [
+        json!({"code":"insufficient_quota"}),
+        json!({"status":402, "message":"request refused"}),
+        json!({"message":json!({"error":{"code":null,"message":"积分余额不足，请充值后重试","type":"invalid_request_error"}}).to_string()}),
+        json!({"message":"可用额度已耗尽"}),
+        json!({"code":"rate_limit_exceeded", "status":429,"message":"积分余额不足，请充值后重试"}),
+        json!({"code":"insufficient_balance", "error":{"status":429}}),
+    ] {
+        let event = json!({"type":"turn.failed", "error":error});
+        let stdout = format!("{{\"type\":\"error\",\"message\":\"HTTP 429\"}}\n{event}\n");
+        assert!(
+            matches!(
+                parse_codex_output(
+                    stdout.as_bytes(),
+                    b"previous connection failed",
+                    Some(1),
+                    None
+                ),
+                CodexParseResult::Fault {
+                    failure_class: FailureClass::PaymentRequired402,
+                    ..
+                }
+            ),
+            "{event}"
+        );
+    }
+    let unrelated = br#"{"type":"turn.failed","error":{"code":"rate_limit_exceeded","message":"request 40205"}}"#;
+    assert!(matches!(
+        parse_codex_output(unrelated, b"", Some(1), None),
+        CodexParseResult::Fault {
+            failure_class: FailureClass::RateLimited429,
+            ..
+        }
+    ));
+
+    let unrelated = br#"{"type":"turn.failed","error":{"message":"request-id: req-402-example"}}"#;
+    assert!(matches!(
+        parse_codex_output(unrelated, b"", Some(1), None),
+        CodexParseResult::Fault {
+            failure_class: FailureClass::ExecutionError,
+            ..
+        }
+    ));
     // 4. 429 rate limit with retry-after
     let err_429 = "{\"type\":\"error\",\"message\":\"429 Too Many Requests; retry-after: 45\"}\n";
     match parse_codex_output(err_429.as_bytes(), b"", Some(1), None) {
@@ -1134,6 +1178,88 @@ target_ref = "refs/heads/orch/integration"
     unsafe {
         std::env::remove_var(env_name);
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn long_codex_output_keeps_terminal_diagnosis_and_redacted_tail() {
+    use orch_runtime::scheduler::{MockAcceptanceRunner, MockFinalizeHandler, MockHealthChecker};
+    let dir = tempdir().unwrap();
+    let shim = dir.path().join("long_output.cmd");
+    let script = dir.path().join("long_output.ps1");
+    fs::write(
+        &script,
+        concat!(
+            "\u{feff}",
+            r#"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::WriteLine('{"type":"thread.started","thread_id":"session_long"}')
+1..1300 | ForEach-Object { [Console]::WriteLine(('x' * 1024)) }
+[Console]::Error.WriteLine('stderr start')
+[Console]::Error.WriteLine(('y' * 94000))
+[Console]::Error.WriteLine('stderr end ' + $env:SystemRoot)
+[Console]::WriteLine('{"type":"turn.failed","error":{"message":"积分余额不足，请充值后重试"}}')
+exit 1
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(&shim, format!("@echo off\r\npowershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"\r\n",script.display())).unwrap();
+    let mut cfg = Config::parse(include_str!("../orch.example.toml")).unwrap();
+    cfg.runtime.db_path = dir.path().join("orch.sqlite3");
+    cfg.runtime.artifact_root = dir.path().join("artifacts");
+    cfg.repos.get_mut("orch-pilot").unwrap().root = dir.path().to_owned();
+    cfg.workers.sol.codex_bin = shim;
+    cfg.workers.sol.credential_env = "SystemRoot".into();
+    let mut db = Store::open(&cfg.runtime.db_path).unwrap();
+    db.sync_repos(&cfg).unwrap();
+    let task = sample_task_record(Access::Write, "fix", None);
+    let id = db
+        .enqueue_task_idempotent(
+            "dispatch",
+            "long_output",
+            &task.brief,
+            &task.base_oid,
+            cfg.runtime.task_defaults(),
+        )
+        .unwrap()
+        .receipt
+        .id;
+    let store = Arc::new(Mutex::new(db));
+    let scheduler = Arc::new(Scheduler::new(
+        Arc::clone(&store),
+        cfg.clone(),
+        Arc::new(RealWorkerExecutor::new(Arc::clone(&store), cfg.clone())),
+        Arc::new(MockAcceptanceRunner::default()),
+        Arc::new(MockFinalizeHandler),
+        Arc::new(MockHealthChecker::default()),
+    ));
+    assert!(scheduler.run_once().await.unwrap());
+    let db = store.lock().unwrap();
+    let evidence = |kind| {
+        let artifact = db.get_latest_task_artifact(&id, kind).unwrap().unwrap();
+        fs::read_to_string(cfg.runtime.artifact_root.join(artifact.rel_path)).unwrap()
+    };
+    let log = evidence("transcript");
+    assert!(log.len() <= 65536);
+    for word in [
+        "session_long",
+        "truncated",
+        "余额不足",
+        "stderr start",
+        "stderr end [REDACTED]",
+    ] {
+        assert!(log.contains(word), "missing {word}");
+    }
+    assert!(!log.contains(&std::env::var("SystemRoot").unwrap()));
+    let error: Value = serde_json::from_str(&evidence("terminal_error")).unwrap();
+    assert_eq!(error["failure_class"], "payment_required_402");
+    assert_eq!(error["exit_code"], 1);
+    assert!(!error.to_string().contains("余额"));
+    assert_eq!(
+        db.get_task(&id).unwrap().reason_code,
+        "payment_required_402"
+    );
 }
 
 #[cfg(windows)]

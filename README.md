@@ -90,7 +90,7 @@ Copy-Item orch.example.toml orch.toml
 
 编辑 `orch.toml` 中的关键字段：
 - `[workers.sol]`：配置 `provider`、`model`、`allowed_providers`、`allowed_models` 与 `credential_env`（环境变量名）。`reasoning_effort` 默认为 `high`。省略 `codex_bin` 时，Windows 会自动探测 `%APPDATA%\npm\codex.cmd` 与 `PATH`。
-- `[workers.hydrogen]`：配置 `gateway_endpoint_env`（环境变量名）与可选 `gemlatch_bin`。仅运行 Sol 写任务时，可省略 `gemlatch_bin` 和实际网关环境变量，并将 `[runtime].second_review` 设为 `"off"` 关闭自动异构二审。
+- `[workers.hydrogen]`：配置 `gateway_endpoint_env`（环境变量名）与可选 `gemlatch_bin`。仅运行 Sol 写任务时，可省略 `gemlatch_bin` 和实际网关环境变量，并将 `[runtime].second_review` 设为 `"off"` 跳过普通改动的自动二审。敏感路径、二进制变更或缺失的冻结差异统计仍需独立审阅。
 - `[repos.<repo_id>]`：设置目标仓库 `root`、未检出集成分支 `target_ref`（如 `refs/heads/orch/integration`）、`forbidden_paths` 与验收命令 `[repos.<repo_id>.checks]`。
 
 ### 3. 准备未检出目标集成分支
@@ -141,6 +141,15 @@ git -C C:\path\to\your-repo branch orch/integration HEAD
 | `channel_health` | - | `channel` | 探测 `hydrogen` / `sol` 可用性与熔断器状态 |
 | `ledger_report` | `from_utc`, `to_utc` | `repo_id`, `channel`, `cursor` | 按 UTC 时间范围聚合执行统计、耗时与失败分类账本 |
 
+### 版本与只读配置检查
+
+```powershell
+orch --version
+orch check-config --config .\orch.toml
+```
+
+版本串包含包版本、源码指纹、目标平台和构建类型。`check-config` 使用调度器的配置解析器，返回生效的默认二审策略和注册仓库数量。它不打开台账，也不连接供应商。详见[验收、二审与记账说明](docs/runtime-quality.md)。
+
 ### CLI 派单与收集
 
 ```powershell
@@ -174,7 +183,7 @@ orch scheduler --config orch.toml [--resident]
 ### 低风险自动合并与基线
 
 - 简报可用 `"auto_merge":"low_risk"` 或 CLI 的 `--auto-merge-low-risk` 显式启用自动合并。自动合并适用于目标为 `refs/heads/orch/integration` 的独立写任务。至多修改两个文件，新增行和删除行之和不超过 150，且 `allowed_globs` 必须明确覆盖所有变更。重命名检查源和目标路径。安全、鉴权、沙箱、CI、公共 API 或协议路径以及二进制或无法核实统计的变更须人工拍板。
-- 仓库至少配置一项检查。使用 `repo_id` 时，简报须选中仓库配置中的全部检查。所有检查须通过，且合并时在 detached worktree 复验。若触发二审，自动合并要求绑定冻结候选提交的 `pass` 审阅明确包含 `"blockers":[]`。集成引用必须未检出，并通过旧 OID 的 CAS。
+- 仓库至少配置一项检查。使用 `repo_id` 时，简报须选中仓库配置中的全部检查。所有检查须通过，且合并时在 detached worktree 复验。若触发二审，自动合并要求独立通道提供绑定冻结候选提交的 `pass` 审阅明确包含 `"blockers":[]`。集成引用必须未检出，并通过旧 OID 的 CAS。
 - 成功的收据包含 `auto_merged: true`、实际 `commit_sha`、`diff_stat` 和清理状态。风险门槛或 CAS 阻止自动合并时，收据附上 `auto_merge_block_reason` 并保留任务 worktree。自动合并的 CAS 始终基于任务原始基线。收集待拍板的写任务时，`decision_token` 绑定目标引用的当前 OID。读取目标失败时收集返回错误。若目标再次变化，请重新收集、审阅并显式调用 `task_finalize`；合并会在批准的目标上复验并做 CAS。DAG 的自动合并请求以 `graph_auto_merge_unsupported` 返回，保留图级令牌以供 `task_finalize`。
 - 在为写任务创建 worktree 前，若集成引用是仓库 `HEAD` 的严格祖先，运行时会对未检出的集成引用做 CAS 快进。收据中的 `baseline_status` 报告 `fast_forwarded`、`up_to_date`、`integration_ahead`、`diverged` 或其他基线结果。领先或分叉时从现有集成引用创建 worktree。DAG 的 `base_from` 节点继承父节点候选提交。
 
@@ -184,13 +193,13 @@ orch scheduler --config orch.toml [--resident]
 
 同一 Git 公共目录的目录别名和 linked worktree 共用路径互斥。匹配已注册仓库时应用注册策略及其中的全部检查。`repo_id` 仅接受注册仓库 ID，临时任务应使用 `repo_path`。临时仓库在 SQLite 保存原有的检查配置，新的有效 linked worktree 可更新同一身份的临时根目录，已有任务仍可通过该根目录收集和拍板。
 
-首次临时写任务从 `HEAD` 创建稳定的 `refs/orch/adhoc/<hash>`。临时写任务必须通过 `git diff --check`，覆盖 worker 已提交的变更。检测到根目录的 `Cargo.toml` 时还运行 `cargo test`。`checks: []` 仍会运行这些默认检查。使用 MCP `task_finalize` 和收据令牌可人工合并到临时引用并移除任务 worktree 和任务分支，合并结果保留在临时引用上。
+首次临时写任务从 `HEAD` 创建稳定的 `refs/orch/adhoc/<hash>`。临时写任务必须通过 `git diff --check`，覆盖 worker 已提交的变更。检测到根目录的 `Cargo.toml` 时还运行 `cargo test`。临时写任务还按改动目录发现 Python、JavaScript、TypeScript 项目的[自动验收项](docs/runtime-quality.md)。`checks: []` 仍会运行这些默认检查。功能测试缺失时收据标记 `not_run`。使用 MCP `task_finalize` 和收据令牌可人工合并到临时引用并移除任务 worktree 和任务分支，合并结果保留在临时引用上。
 
 临时只读任务使用独立 worktree。任务结算且 worker 已退出后，运行时自动清理该 worktree 和任务分支。收据与报告仍保存在 `artifact_root`。启动恢复会补做未完成的清理。请将 `artifact_root` 与任务 worktree 目录分开。
 
 ### 延迟清理
 
-`cleanup: "remove"` 遇到读租约、文件占用或无法核实 worktree 时，已合并或丢弃的任务及 DAG 可保留 `cleanup_pending`。占用解除后，使用 `orch serve` 启动下一次调度器恢复，再收集最新的清理状态。若 Git 已移除 worktree 登记，重试会核对先前记录的目录身份。身份无法确认时保留 `cleanup_pending`。重试仅处理已请求移除的任务 worktree 和任务分支，已更新的目标引用保持原样。
+`cleanup: "remove"` 遇到读租约、文件占用或无法核实 worktree 时，已合并或丢弃的任务及 DAG 可保留 `cleanup_pending`。占用解除后，使用 `orch serve` 启动下一次调度器恢复，再收集最新的清理状态。若 Git 已移除 worktree 登记，重试会核对先前记录的目录身份。身份无法确认、遗留目录无法完整遍历或含链接和重解析点时，保留 `cleanup_pending`。状态未变的清理重试不会刷新旧任务的更新时间。重试仅处理已请求移除的任务 worktree 和任务分支，已更新的目标引用保持原样。
 
 ### Sol 执行与超时
 
@@ -203,7 +212,7 @@ orch scheduler --config orch.toml [--resident]
 ### 账本与终态事件
 
 - `ledger_report.usage_coverage` 以 Sol 与 Hydrogen 的账本尝试为分母。它报告有任意用量的尝试数、四项 Token 计数均已知的尝试数，以及 `input_tokens`、`cached_input_tokens`、`output_tokens` 和 `reasoning_tokens` 各项的覆盖率与合计。旧账本行中缺失的字段保持未知。
-- 每个终态任务在数据库同目录的 `events.jsonl` 中追加一行，包括 `task_id`、`repo_id`、`kind`、`worker`、`effort`、`duration_ms`、四项 `usage`、`outcome` 和 `checks`。取消或图超时会立即更新任务状态。仍有活动尝试时，事件等到账本提交后写出，以包含已知的用量和耗时。`duration_ms` 为账本记录的执行和验证耗时总和。未知的 Token 数、执行通道和 effort 使用 `null`。启动时重放 SQLite 中尚待写入的事件，并按 `task_id` 去重。
+- 每个终态任务在数据库同目录的 `events.jsonl` 中追加一行，包括 `task_id`、`repo_id`、`kind`、`worker`、`effort`、`duration_ms`、四项 `usage`、`outcome` 和 `checks`。取消或图超时会立即更新任务状态。仍有活动尝试时，事件等到账本提交后写出，以包含已知的用量和耗时。`duration_ms` 累计执行、验收和二审耗时。`timing_ms` 分列各阶段，排队和中断恢复等待单独计时。`attempt_metrics` 仅包含实际调用，`blocked_attempts` 和 `queue_timeouts` 单列。未知的 Token 数、执行通道和 effort 使用 `null`。启动时重放 SQLite 中尚待写入的事件，并按 `task_id` 去重。
 
 ---
 
@@ -260,7 +269,7 @@ cargo build --release --locked
 ## 已知限制（Known Limitations）
 
 - **平台与成熟度**：v0.1.0 为实验性早期预览版，目前仅支持 Windows 10/11；进程树管理依赖 Win32 Job Object，尚不支持 Linux/macOS。
-- **受信本地环境**：仓库验收命令默认继承宿主环境变量，可通过 `acceptance_env_allowlist` 配置白名单；执行仍以当前用户权限运行。worktree 与 Job Object 提供工作区隔离和进程生命周期管理，不构成运行不受信代码的安全沙箱。
+- **受信本地环境**：已注册仓库的验收命令默认继承宿主环境变量，新增的临时 Python 和前端检查默认使用基础环境变量白名单。可通过 `acceptance_env_allowlist` 配置白名单；执行仍以当前用户权限运行。worktree 与 Job Object 提供工作区隔离和进程生命周期管理，不构成运行不受信代码的安全沙箱。
 - **大 diff 截断**：子进程 stdout/stderr 默认各最多保留 1 MiB。Git、验收和 worker 在检测到截断时会显式失败并记录完整性证据；需拆分任务或提高受控输出策略。
-- **可选通道的边界**：只读任务和异构二审需要 Hydrogen。二审通道不可用时，待审写任务进入 `needs_brain`。
+- **可选通道的边界**：只读任务和异构二审需要 Hydrogen。普通改动可降级为 Sol 同通道复审并交由人工拍板。高风险任务的独立审阅不可用时，运行时阻止进入 `ready`。
 - **维护恢复**：停止实例后可运行 `orch maint --config <orch.toml>`，在同一配置所有权和数据库互斥锁下执行启动恢复、finalization 对账及受保护清理重试。

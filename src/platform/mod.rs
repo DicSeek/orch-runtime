@@ -164,6 +164,9 @@ pub struct CommandSpec {
     pub env_allowlist: Option<Vec<String>>,
     pub stdin_bytes: Option<Vec<u8>>,
     pub max_output_bytes: usize,
+    /// Keep both ends for human diagnostics. Machine-readable commands keep
+    /// their prefix-only capture and must still reject truncated output.
+    pub(crate) diagnostic_tail: bool,
     pub(crate) batch_invocation: Option<(PathBuf, Vec<String>)>,
 }
 
@@ -177,6 +180,7 @@ impl CommandSpec {
             env_allowlist: None,
             stdin_bytes: None,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            diagnostic_tail: false,
             batch_invocation: None,
         }
     }
@@ -194,6 +198,7 @@ impl CommandSpec {
             env_allowlist: None,
             stdin_bytes: None,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            diagnostic_tail: false,
             batch_invocation: Some((batch_program.into(), args)),
         }
     }
@@ -756,17 +761,25 @@ mod win32 {
         });
 
         let max_out = spec.max_output_bytes;
+        let diagnostic_tail = spec.diagnostic_tail;
         let stdout_activity = activity;
         let stdout_thread = std::thread::spawn(move || {
             read_bounded(
                 fs::File::from(stdout_read.0),
                 max_out,
+                diagnostic_tail,
                 stdout_activity.as_deref(),
                 observe_stdout,
             )
         });
         let stderr_thread = std::thread::spawn(move || {
-            read_bounded(fs::File::from(stderr_read.0), max_out, None, |_| false)
+            read_bounded(
+                fs::File::from(stderr_read.0),
+                max_out,
+                diagnostic_tail,
+                None,
+                |_| false,
+            )
         });
 
         Ok(SpawnedProcess {
@@ -984,10 +997,14 @@ mod win32 {
     fn read_bounded(
         mut file: fs::File,
         max_bytes: usize,
+        diagnostic_tail: bool,
         activity: Option<&Mutex<Instant>>,
         mut observe: impl FnMut(&[u8]) -> bool,
     ) -> (Vec<u8>, bool) {
         let mut out = Vec::new();
+        let mut tail = std::collections::VecDeque::new();
+        let tail_budget = if diagnostic_tail { max_bytes / 2 } else { 0 };
+        let head_budget = max_bytes - tail_budget;
         let mut truncated = false;
         let mut buf = [0u8; 8192];
         loop {
@@ -1000,14 +1017,15 @@ mod win32 {
                             *activity.lock().expect("command activity lock") = Instant::now();
                         }
                     }
-                    if out.len() < max_bytes {
-                        let take = (max_bytes - out.len()).min(n);
-                        out.extend_from_slice(&buf[..take]);
-                        if take < n {
-                            truncated = true;
-                        }
-                    } else {
+                    let take = (head_budget - out.len()).min(n);
+                    out.extend_from_slice(&buf[..take]);
+                    if tail.len() + (n - take) > tail_budget {
                         truncated = true;
+                    }
+                    if tail_budget > 0 && n > take {
+                        let chunk = &buf[take.max(n.saturating_sub(tail_budget))..n];
+                        tail.drain(..(tail.len() + chunk.len()).saturating_sub(tail_budget));
+                        tail.extend(chunk.iter().copied());
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -1018,6 +1036,19 @@ mod win32 {
                 }
             }
         }
+        if truncated && tail_budget > 0 {
+            // Drop split lines at the gap (including any partial credentials).
+            const GAP: &[u8] = b"\n[... capture truncated ...]\n";
+            let limit = out.len().saturating_sub(GAP.len());
+            out.truncate(out[..limit].iter().rposition(|&b| b == b'\n').unwrap_or(0));
+            out.extend_from_slice(&GAP[..head_budget.min(GAP.len())]);
+            let skip = tail
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(tail.len(), |i| i + 1);
+            tail.drain(..skip);
+        }
+        out.extend(tail);
         (out, truncated)
     }
 
@@ -1256,6 +1287,7 @@ mod tests {
             env_allowlist: None,
             stdin_bytes: None,
             max_output_bytes: 64 * 1024,
+            diagnostic_tail: false,
             batch_invocation: None,
         };
         let output = run_command_with_timeouts_in_job(

@@ -43,6 +43,8 @@ pub(super) struct CodexOutputParser {
     saw_turn_completed: bool,
     saw_turn_failed: bool,
     error_messages: String,
+    // Keep the terminal provider diagnosis even if earlier retries filled the log.
+    provider_fault: Option<(FailureClass, Option<u64>)>,
     usage: WorkerUsage,
     usage_snapshot: WorkerUsage,
 }
@@ -145,6 +147,9 @@ impl CodexOutputParser {
     }
 
     fn record_error(&mut self, val: &Value) {
+        if let Some(fault) = provider_error(val, 0) {
+            self.provider_fault = Some(fault);
+        }
         if self.error_messages.len() < 8192 {
             if let Some(message) = extract_error_text(val) {
                 if !self.error_messages.is_empty() {
@@ -197,7 +202,9 @@ impl CodexOutputParser {
             } else {
                 parts.join(" | ")
             };
-            let (failure_class, retry_after_s) = classify_codex_error(&combined);
+            let (failure_class, retry_after_s) = self
+                .provider_fault
+                .unwrap_or_else(|| classify_codex_error(&combined));
             return CodexParseResult::Fault {
                 failure_class,
                 detail: combined.chars().take(800).collect(),
@@ -326,18 +333,126 @@ fn extract_error_text(val: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+// Drivers may put the provider's JSON body inside error.message as a string.
+// Inspect only error fields, never tool output or the successful model response.
+fn provider_error(value: &Value, depth: u8) -> Option<(FailureClass, Option<u64>)> {
+    if depth > 5 {
+        return None;
+    }
+    let message = value
+        .as_str()
+        .or_else(|| value.get("message")?.as_str())
+        .unwrap_or_default()
+        .trim();
+    let retry = value
+        .get("retry_after")
+        .and_then(|s| s.as_u64().or_else(|| s.as_str()?.parse().ok()))
+        .or_else(|| extract_retry_after_seconds(&message.to_ascii_lowercase()));
+    let nested = value
+        .get("error")
+        .and_then(|v| provider_error(v, depth + 1))
+        .or_else(|| {
+            if !message.starts_with('{') {
+                return None;
+            }
+            provider_error(&serde_json::from_str::<Value>(message).ok()?, depth + 1)
+        });
+    let mut structured = None;
+    for key in ["code", "type", "status", "status_code", "http_status"] {
+        let Some(field) = value.get(key) else {
+            continue;
+        };
+        let code = match field {
+            Value::String(s) => s.to_ascii_lowercase(),
+            Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        match code.as_str() {
+            "402"
+            | "insufficient_quota"
+            | "insufficient_balance"
+            | "payment_required"
+            | "quota_exhausted"
+            | "billing_hard_limit_reached"
+            | "insufficient_credits" => return Some((FailureClass::PaymentRequired402, None)),
+            "429" | "rate_limited" | "rate_limit_exceeded" | "rate_limit_error" => {
+                structured.get_or_insert(FailureClass::RateLimited429);
+            }
+            "401" | "403" | "model_not_found" | "invalid_api_key" => {
+                structured.get_or_insert(FailureClass::ConfigOrModelError);
+            }
+            _ => {}
+        }
+    }
+    let (class, after) = classify_codex_error(message);
+    // Some gateways wrap an exhausted balance in a generic HTTP 429.
+    if class == FailureClass::PaymentRequired402
+        || matches!(nested, Some((FailureClass::PaymentRequired402, _)))
+    {
+        return Some((FailureClass::PaymentRequired402, None));
+    }
+    let (class, after) = nested.unwrap_or((structured.unwrap_or(class), after));
+    (class != FailureClass::ExecutionError).then_some((
+        class,
+        if class == FailureClass::RateLimited429 {
+            after.or(retry)
+        } else {
+            None
+        },
+    ))
+}
+
 pub fn classify_codex_error(text: &str) -> (FailureClass, Option<u64>) {
     let lower = text.to_ascii_lowercase();
-    if lower.contains("402")
+    let status = |code: &str| {
+        lower.match_indices(code).any(|(offset, _)| {
+            let prefix = lower[..offset]
+                .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '"'));
+            let suffix = &lower[offset + code.len()..];
+            !suffix.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                && (prefix.is_empty()
+                    || [
+                        "http",
+                        "http/1.1",
+                        "http/2",
+                        "status",
+                        "status_code",
+                        "code",
+                        "error",
+                    ]
+                    .iter()
+                    .any(|marker| prefix.ends_with(marker)))
+        })
+    };
+    if status("402")
         || lower.contains("payment required")
         || lower.contains("payment_required")
         || lower.contains("insufficient_quota")
         || lower.contains("insufficient balance")
-        || lower.contains("billing")
+        || lower.contains("insufficient_balance")
+        || lower.contains("insufficient credits")
+        || lower.contains("billing hard limit")
+        || [
+            "余额不足",
+            "积分不足",
+            "额度已耗尽",
+            "额度耗尽",
+            "额度不足",
+            "配额已耗尽",
+            "配额不足",
+            "积分已用完",
+            "积分耗尽",
+            "余额已耗尽",
+            "配额已用完",
+            "额度已用完",
+            "请充值后重试",
+        ]
+        .iter()
+        .any(|term| lower.contains(term))
     {
         return (FailureClass::PaymentRequired402, None);
     }
-    if lower.contains("429")
+    if status("429")
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
         || lower.contains("too many requests")
@@ -345,8 +460,8 @@ pub fn classify_codex_error(text: &str) -> (FailureClass, Option<u64>) {
         let retry_after = extract_retry_after_seconds(&lower);
         return (FailureClass::RateLimited429, retry_after);
     }
-    if lower.contains("401")
-        || lower.contains("403")
+    if status("401")
+        || status("403")
         || lower.contains("unauthorized")
         || lower.contains("invalid api key")
         || lower.contains("authentication")

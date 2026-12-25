@@ -22,7 +22,7 @@ use orch_runtime::{
         MockClock, MockFinalizeHandler, MockHealthChecker, MockWorkerExecutor, Scheduler,
         WorkerExecutor,
     },
-    store::{BreakerKey, Store},
+    store::{BreakerKey, BreakerPermit, Store},
 };
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -519,6 +519,29 @@ async fn test_2_dag_explicit_review_of_node_reuse() {
         request_id: Some("req_graph_review".to_owned()),
     };
 
+    // A normal edge requires ready, but the parent cannot become ready until its
+    // reviewer finishes. Reject this graph before persisting any of its edges.
+    let mut duplicate = graph_spec.clone();
+    duplicate.nodes[1].depends_on.push("fix".to_owned());
+    let error = duplicate.validate().unwrap_err();
+    assert!(error.to_string().contains("review_of"), "{error}");
+
+    let mut indirect = graph_spec.clone();
+    let mut check = graph_spec.nodes[1].clone();
+    check.node_id = "check".to_owned();
+    check.review_of = None;
+    check.brief.upstream_artifacts.clear();
+    check.depends_on.push("fix".to_owned());
+    indirect.nodes.push(check);
+    indirect.nodes[1].depends_on.push("check".to_owned());
+    assert!(indirect
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("cycle"));
+    indirect.nodes[2].depends_on.clear();
+    indirect.validate().unwrap();
+
     let enq = store
         .lock()
         .unwrap()
@@ -614,6 +637,63 @@ impl WorkerExecutor for BarrierSolExecutor {
     }
 }
 
+#[test]
+fn stale_completion_cannot_override_billing_cooldown_or_probe() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path(), dir.path());
+    let mut db = Store::open(&cfg.runtime.db_path).unwrap();
+    let key = BreakerKey::for_worker(Worker::Sol, &cfg);
+    let now = Utc::now();
+    let opened = db
+        .record_breaker_failure(
+            &key,
+            FailureClass::PaymentRequired402,
+            None,
+            &cfg.breaker,
+            now,
+        )
+        .unwrap();
+    db.record_breaker_attempt_success(&key, "old", now).unwrap();
+    for fault in [
+        FailureClass::RateLimited429,
+        FailureClass::Timeout,
+        FailureClass::ExecutionError,
+    ] {
+        let b = db
+            .record_breaker_attempt_failure(&key, "old", fault, Some(2), &cfg.breaker, now)
+            .unwrap();
+        assert_eq!(b.state, "open");
+        assert_eq!(b.last_failure_class, Some(FailureClass::PaymentRequired402));
+    }
+    let later = opened.open_until.unwrap() + TimeDelta::seconds(1);
+    assert_eq!(
+        db.acquire_breaker_permit(&key, "probe", 30, later).unwrap(),
+        BreakerPermit::HalfOpenProbe
+    );
+    db.record_breaker_attempt_success(&key, "old", later)
+        .unwrap();
+    db.record_breaker_attempt_failure(
+        &key,
+        "old",
+        FailureClass::Timeout,
+        None,
+        &cfg.breaker,
+        later,
+    )
+    .unwrap();
+    assert_eq!(
+        db.get_breaker(&key)
+            .unwrap()
+            .unwrap()
+            .probe_lease_owner
+            .as_deref(),
+        Some("probe")
+    );
+    db.record_breaker_attempt_success(&key, "probe", later)
+        .unwrap();
+    assert_eq!(db.get_breaker(&key).unwrap().unwrap().state, "closed");
+}
+
 #[tokio::test]
 async fn test_3_402_persistent_cooldown_restart_retention_and_single_half_open_probe() {
     let dir = tempdir().unwrap();
@@ -701,6 +781,21 @@ async fn test_3_402_persistent_cooldown_restart_retention_and_single_half_open_p
         store.lock().unwrap().get_task(&t2).unwrap().execution_state,
         ExecutionState::InfraExhausted
     );
+    for (id, summary) in [(&t1, "payment_required_402"), (&t2, "payment_circuit_open")] {
+        let response = McpServer::new(Arc::clone(&scheduler1))
+            .handle_request(&json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"task_collect","arguments":{"id":id}}
+            }))
+            .await
+            .unwrap();
+        let receipt = parse_tool_json(&response["result"]);
+        assert_eq!(receipt["reason_summary"], summary);
+        assert_eq!(
+            receipt["recommended_action"],
+            "check_provider_balance_before_retry"
+        );
+    }
     let reqs1 = worker1.recorded_requests();
     assert_eq!(
         reqs1.iter().filter(|r| r.worker == Worker::Sol).count(),

@@ -2,6 +2,21 @@ use super::ExecutionState;
 
 pub(crate) const REASON_SUMMARY_MAX_BYTES: usize = 200;
 
+pub(crate) fn recommended_action(cause: &str) -> Option<&'static str> {
+    match cause {
+        "payment_required_402" | "payment_circuit_open" => {
+            Some("check_provider_balance_before_retry")
+        }
+        "rate_limited_429" | "rate_limited" => Some("wait_for_rate_limit_reset"),
+        "channel_queue_timeout" => Some("retry_when_worker_slot_is_available"),
+        "independent_review_required" | "review_evidence_missing" => {
+            Some("obtain_independent_review_for_candidate")
+        }
+        "second_review_unavailable" => Some("check_reviewer_availability"),
+        _ => None,
+    }
+}
+
 pub(crate) fn classify_failure(
     state: ExecutionState,
     cause: &str,
@@ -17,6 +32,8 @@ pub(crate) fn classify_failure(
             | "second_review_failed"
             | "second_review_inconclusive"
             | "second_review_oid_mismatch"
+            | "independent_review_required"
+            | "review_evidence_missing"
             | "second_review_unavailable" => "review_blocker",
             "check_fail_after_repair" | "quality_repair_limit_exceeded" => {
                 "check_fail_after_repair"
@@ -34,14 +51,16 @@ pub(crate) fn classify_failure(
         ExecutionState::InfraExhausted => match cause {
             "timeout" | "attempt_timeout" | "idle_timeout" | "wall_timeout" => "timeout",
             "disconnected" => "disconnected",
+            "channel_queue_timeout" => "queue_timeout",
+            "payment_circuit_open" => "breaker_open",
             "rate_limited" | "rate_limited_429" => "rate_limited",
+            "payment_required_402" => "payment_required_402",
             "breaker_open" | "circuit_open" => "breaker_open",
             "worker_crash"
             | "config_or_model_error"
             | "execution_error"
             | "node_infra_exhausted"
-            | "parse_error"
-            | "payment_required_402" => "worker_crash",
+            | "parse_error" => "worker_crash",
             "runtime_interrupted" => "runtime_interrupted",
             _ => {
                 let summary = "unclassified_infrastructure_failure";

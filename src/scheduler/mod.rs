@@ -1,5 +1,7 @@
 mod auto_merge;
 pub mod path_mutex;
+#[cfg(test)]
+mod review_tests;
 
 fn frozen_api_risk(
     repo: Option<&std::path::Path>,
@@ -1344,17 +1346,22 @@ impl Scheduler {
 
             if let Some(failure_class) = blocked_breaker_failure(&breaker_permit) {
                 let mut store = self.store.lock().expect("store lock");
+                let cause = if failure_class == Some(FailureClass::PaymentRequired402) {
+                    "payment_circuit_open"
+                } else {
+                    "circuit_open"
+                };
                 store.finish_attempt_with_ledger(
                     &attempt_id,
                     "failed",
-                    "circuit_open",
+                    cause,
                     None,
                     &attempt_ledger(
                         &task,
                         (worker, "execute"),
                         self.now_utc(),
                         0,
-                        "failed",
+                        "blocked",
                         failure_class,
                         None,
                     ),
@@ -1364,7 +1371,7 @@ impl Scheduler {
                     &task.id,
                     revision,
                     ExecutionState::InfraExhausted,
-                    "circuit_open",
+                    cause,
                     None,
                     None,
                 )?;
@@ -1384,7 +1391,12 @@ impl Scheduler {
                 timeout: attempt_budget,
                 cancel: task_cancel.child_token(),
             };
-            let (outcome, duration_ms) = self.run_worker_attempt(req).await;
+            let Some((outcome, duration_ms)) = self
+                .run_worker_attempt(req, &attempt_id, revision, false)
+                .await?
+            else {
+                return Ok(());
+            };
 
             match outcome {
                 AttemptOutcome::Canceled {
@@ -1394,9 +1406,6 @@ impl Scheduler {
                     let now_done = self.now_utc();
                     let session_id = session_id.or(observed_session);
                     let mut store = self.store.lock().expect("store lock");
-                    if breaker_permit == BreakerPermit::HalfOpenProbe {
-                        let _ = store.release_probe_lease(&breaker_key, &attempt_id, now_done);
-                    }
                     store.finish_attempt_with_ledger(
                         &attempt_id,
                         "canceled",
@@ -1444,13 +1453,6 @@ impl Scheduler {
                         usage,
                     );
                     let mut store = self.store.lock().expect("store lock");
-                    store.record_breaker_failure(
-                        &breaker_key,
-                        FailureClass::Timeout,
-                        None,
-                        &self.config.breaker,
-                        now_done,
-                    )?;
                     store.finish_attempt_with_ledger(
                         &attempt_id,
                         "timed_out",
@@ -1487,19 +1489,11 @@ impl Scheduler {
                 }
                 AttemptOutcome::ChannelFault {
                     failure_class,
-                    retry_after_s,
                     usage,
                     ..
                 } => {
                     let now_done = self.now_utc();
                     let mut store = self.store.lock().expect("store lock");
-                    store.record_breaker_failure(
-                        &breaker_key,
-                        failure_class,
-                        retry_after_s,
-                        &self.config.breaker,
-                        now_done,
-                    )?;
                     store.finish_attempt_with_ledger(
                         &attempt_id,
                         "failed",
@@ -1536,7 +1530,6 @@ impl Scheduler {
                     let cand_oid = candidate_oid.unwrap_or_else(|| task.base_oid.clone());
                     {
                         let mut store = self.store.lock().expect("store lock");
-                        store.record_breaker_success(&breaker_key, self.now_utc())?;
                         store.upsert_worker_session(
                             &task.id,
                             worker,
@@ -1788,7 +1781,7 @@ impl Scheduler {
                             .unwrap_or(self.config.runtime.second_review);
                         let changed_paths = self.acceptance_runner.last_changed_paths(&task.id);
                         let mut api_risk = git::mergetx_risk::ApiRiskSignal::Clear;
-                        if policy == SecondReview::KeyOnly && self.manage_git_worktrees {
+                        if policy != SecondReview::Off && self.manage_git_worktrees {
                             let repo = worktree_path_opt.clone().or_else(|| repo_root_opt.clone());
                             let base = task.base_oid.clone();
                             let candidate = final_cand_oid.clone();
@@ -1826,7 +1819,19 @@ impl Scheduler {
                             }
                         };
 
-                        let Some(trigger_reason) = trigger else {
+                        // Risk must take priority over a generic file-count or
+                        // size trigger, otherwise a large auth change could fall back.
+                        let risk = crate::acceptance::matched_high_risk_path(&changed_paths)
+                            .or_else(|| {
+                                (api_risk != git::mergetx_risk::ApiRiskSignal::Clear)
+                                    .then(|| api_risk.as_str().to_owned())
+                            })
+                            .or_else(|| {
+                                (has_binary_diff
+                                    || (self.manage_git_worktrees && frozen_diff_stats.is_none()))
+                                .then(|| "binary_or_missing_diff_stats".to_owned())
+                            });
+                        let Some(trigger_reason) = risk.or(trigger) else {
                             let mut store = self.store.lock().expect("store lock");
                             let _ = try_transition(
                                 &mut store,
@@ -1969,33 +1974,164 @@ impl Scheduler {
         })
     }
 
-    async fn run_worker_attempt(&self, mut req: AttemptRequest) -> (AttemptOutcome, u64) {
-        if req.cancel.is_cancelled() {
-            return (AttemptOutcome::canceled(), 0);
-        }
-        let started = Instant::now();
-        let _permit = if req.worker == Worker::Hydrogen {
-            let permit = tokio::select! {
-                _ = req.cancel.cancelled() => {
-                    return (AttemptOutcome::canceled(), started.elapsed().as_millis() as u64);
-                }
-                permit = tokio::time::timeout(req.timeout, self.hydrogen_sem.acquire()) => permit,
-            };
-            match permit {
-                Ok(permit) => Some(permit.expect("hydrogen sem")),
-                Err(_) => {
-                    return (
-                        AttemptOutcome::timed_out(),
-                        started.elapsed().as_millis() as u64,
-                    )
-                }
+    // An attempt may end locally before the executor is invoked. Keep that
+    // time out of worker latencies, usage coverage and the provider breaker.
+    async fn run_worker_attempt(
+        &self,
+        mut req: AttemptRequest,
+        id: &str,
+        revision: u64,
+        review: bool,
+    ) -> Result<Option<(AttemptOutcome, u64)>, StoreError> {
+        let started_waiting = Instant::now();
+        let queue_budget = if review {
+            (req.timeout / 3).min(Duration::from_secs(30))
+        } else {
+            req.timeout
+        };
+        let permit = if req.worker == Worker::Hydrogen && !req.cancel.is_cancelled() {
+            tokio::select! {
+                biased;
+                _ = req.cancel.cancelled() => None,
+                permit = tokio::time::timeout(queue_budget, self.hydrogen_sem.acquire()) => permit.ok().and_then(Result::ok),
             }
         } else {
             None
         };
+        let queued = started_waiting.elapsed();
+        let now = self.now_utc();
+        req.timeout = req
+            .timeout
+            .saturating_sub(queued)
+            .min(self.remaining_until_opt(req.task.deadline_at));
+        let canceled = req.cancel.is_cancelled();
+        let expired = req.timeout.is_zero() || (req.worker == Worker::Hydrogen && permit.is_none());
+        let wait_ms = queued.as_millis() as u64;
+        let key = BreakerKey::for_worker(req.worker, &self.config);
+        {
+            let mut store = self.store.lock().expect("store lock");
+            // Another request may have opened the circuit while we queued.
+            let breaker = store.get_breaker(&key)?;
+            let blocked = breaker.as_ref().is_some_and(|b| {
+                b.state == "open"
+                    || b.state == "half_open" && b.probe_lease_owner.as_deref() != Some(id)
+            });
+            let state = if canceled {
+                "canceled"
+            } else if blocked {
+                "blocked"
+            } else if expired {
+                "timed_out"
+            } else {
+                "success"
+            };
+            let mut queued_entry = attempt_ledger(
+                &req.task,
+                (
+                    req.worker,
+                    if review {
+                        "review_queue"
+                    } else {
+                        "execute_queue"
+                    },
+                ),
+                now,
+                wait_ms,
+                state,
+                None,
+                None,
+            );
+            queued_entry.channel = "scheduler".into();
+            if canceled || expired || blocked {
+                store.release_probe_lease(&key, id, now)?;
+                let deadline = self.remaining_until_opt(req.task.deadline_at).is_zero();
+                let (to, reason) = if canceled {
+                    (ExecutionState::Canceled, "user_canceled")
+                } else if deadline {
+                    (ExecutionState::TimedOut, "task_deadline_exceeded")
+                } else if blocked {
+                    let cause = if breaker.and_then(|b| b.last_failure_class)
+                        == Some(FailureClass::PaymentRequired402)
+                    {
+                        "payment_circuit_open"
+                    } else {
+                        "circuit_open"
+                    };
+                    (ExecutionState::InfraExhausted, cause)
+                } else {
+                    (ExecutionState::InfraExhausted, "channel_queue_timeout")
+                };
+                store.finish_attempt_with_ledger(
+                    id,
+                    if blocked { "failed" } else { state },
+                    reason,
+                    None,
+                    &queued_entry,
+                )?;
+                if !review || canceled || deadline {
+                    let _ =
+                        try_transition(&mut store, &req.task.id, revision, to, reason, None, None)?;
+                }
+                return Ok(None);
+            }
+            if wait_ms != 0 && req.worker == Worker::Hydrogen {
+                store.record_ledger_entry(&queued_entry)?;
+            }
+        }
+        let result = self.run_admitted_worker(req, review).await;
+        // Publish the outcome before releasing the Hydrogen slot. The next
+        // waiter must see a circuit opened by this attempt on its recheck.
+        {
+            let mut store = self.store.lock().expect("store lock");
+            let now = self.now_utc();
+            match &result.0 {
+                AttemptOutcome::Canceled { .. } => store.release_probe_lease(&key, id, now)?,
+                AttemptOutcome::Completed { .. } => {
+                    store.record_breaker_attempt_success(&key, id, now)?
+                }
+                AttemptOutcome::TimedOut { .. } => {
+                    store.record_breaker_attempt_failure(
+                        &key,
+                        id,
+                        FailureClass::Timeout,
+                        None,
+                        &self.config.breaker,
+                        now,
+                    )?;
+                }
+                AttemptOutcome::ChannelFault {
+                    failure_class,
+                    retry_after_s,
+                    ..
+                } => {
+                    store.record_breaker_attempt_failure(
+                        &key,
+                        id,
+                        *failure_class,
+                        *retry_after_s,
+                        &self.config.breaker,
+                        now,
+                    )?;
+                }
+            }
+        }
+        drop(permit);
+        Ok(Some(result))
+    }
 
-        req.timeout = req.timeout.saturating_sub(started.elapsed());
+    async fn run_admitted_worker(
+        &self,
+        mut req: AttemptRequest,
+        review: bool,
+    ) -> (AttemptOutcome, u64) {
+        let started = Instant::now();
         let budget = req.timeout;
+        let remaining = self.remaining_until_opt(req.task.deadline_at);
+        let grace = if review {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(2)
+        };
         let external_cancel = req.cancel.clone();
         req.cancel = external_cancel.child_token();
         let cancel = req.cancel.clone();
@@ -2003,52 +2139,53 @@ impl Scheduler {
         let mut worker_task = JoinSet::new();
         worker_task.spawn(async move { executor.execute(req).await });
 
-        let outcome =
-            match tokio::time::timeout(budget + Duration::from_secs(2), worker_task.join_next())
-                .await
-            {
-                Ok(Some(Ok(outcome))) => outcome,
-                Ok(_) => AttemptOutcome::ChannelFault {
-                    failure_class: FailureClass::ExecutionError,
-                    detail: "worker execution task stopped unexpectedly".to_owned(),
-                    retry_after_s: None,
-                    usage: None,
-                },
-                Err(_) => {
-                    cancel.cancel();
-                    let outcome =
-                        tokio::time::timeout(Duration::from_secs(8), worker_task.join_next()).await;
-                    worker_task.shutdown().await;
-                    match outcome {
-                        Ok(Some(Ok(outcome @ AttemptOutcome::TimedOut { .. }))) => outcome,
-                        late => {
-                            let (session_id, usage) = match late {
-                                Ok(Some(Ok(AttemptOutcome::Canceled { session_id, usage }))) => {
-                                    (session_id, usage)
-                                }
-                                Ok(Some(Ok(AttemptOutcome::Completed {
-                                    session_id,
-                                    usage,
-                                    ..
-                                }))) => (Some(session_id), usage),
-                                Ok(Some(Ok(AttemptOutcome::ChannelFault { usage, .. }))) => {
-                                    (None, usage)
-                                }
-                                _ => (None, None),
-                            };
-                            if external_cancel.is_cancelled() {
-                                AttemptOutcome::Canceled { session_id, usage }
-                            } else {
-                                AttemptOutcome::TimedOut {
-                                    kind: None,
-                                    session_id,
-                                    usage,
-                                }
+        let outcome = match tokio::time::timeout(budget + grace, worker_task.join_next()).await {
+            Ok(Some(Ok(outcome))) => outcome,
+            Ok(_) => AttemptOutcome::ChannelFault {
+                failure_class: FailureClass::ExecutionError,
+                detail: "worker execution task stopped unexpectedly".to_owned(),
+                retry_after_s: None,
+                usage: None,
+            },
+            Err(_) => {
+                cancel.cancel();
+                let cleanup = if review {
+                    remaining
+                        .saturating_sub(started.elapsed())
+                        .min(Duration::from_millis(250))
+                } else {
+                    Duration::from_secs(8)
+                };
+                let outcome = tokio::time::timeout(cleanup, worker_task.join_next()).await;
+                worker_task.shutdown().await;
+                match outcome {
+                    Ok(Some(Ok(outcome @ AttemptOutcome::TimedOut { .. }))) => outcome,
+                    late => {
+                        let (session_id, usage) = match late {
+                            Ok(Some(Ok(AttemptOutcome::Canceled { session_id, usage }))) => {
+                                (session_id, usage)
+                            }
+                            Ok(Some(Ok(AttemptOutcome::Completed {
+                                session_id, usage, ..
+                            }))) => (Some(session_id), usage),
+                            Ok(Some(Ok(AttemptOutcome::ChannelFault { usage, .. }))) => {
+                                (None, usage)
+                            }
+                            _ => (None, None),
+                        };
+                        if external_cancel.is_cancelled() {
+                            AttemptOutcome::Canceled { session_id, usage }
+                        } else {
+                            AttemptOutcome::TimedOut {
+                                kind: None,
+                                session_id,
+                                usage,
                             }
                         }
                     }
                 }
-            };
+            }
+        };
         (outcome, started.elapsed().as_millis() as u64)
     }
 
@@ -2139,6 +2276,8 @@ impl Scheduler {
             Worker::Hydrogen => "hydrogen",
             Worker::Sol => "sol",
         };
+        let independent_required = independent_review_required(trigger);
+        let can_fallback = reviewer_worker == Worker::Hydrogen && !independent_required;
         let primary_res = self
             .run_single_review_attempt(
                 task,
@@ -2149,13 +2288,13 @@ impl Scheduler {
                 primary_channel,
                 review_attempt_no,
                 false,
+                can_fallback,
                 review_worktree.clone(),
                 diff_paths.clone(),
                 &task_cancel,
             )
             .await?;
 
-        let can_fallback = reviewer_worker == Worker::Hydrogen;
         let (final_worker, final_channel, final_res) = match primary_res {
             ReviewAttemptResult::Settled => return Ok(()),
             ReviewAttemptResult::Completed {
@@ -2201,6 +2340,7 @@ impl Scheduler {
                         "sol_fallback",
                         review_attempt_no + 1,
                         true,
+                        false,
                         review_worktree,
                         diff_paths,
                         &task_cancel,
@@ -2222,8 +2362,12 @@ impl Scheduler {
                 evidence_id,
             } => {
                 let blockers_clear = parsed.as_ref().is_some_and(|review| review.blockers_clear);
-                let (recorded_verdict, next_state, reason_code) =
-                    evaluate_parsed_review(parsed, candidate_oid);
+                let (recorded_verdict, next_state, reason_code) = evaluate_review_evidence(
+                    parsed,
+                    candidate_oid,
+                    independent_required,
+                    final_worker != author_worker && evidence_id.is_some(),
+                );
                 let review_id = store.record_review_run_with_channel(
                     &task.id,
                     candidate_oid,
@@ -2264,7 +2408,11 @@ impl Scheduler {
                     &task.id,
                     revision,
                     ExecutionState::NeedsBrain,
-                    "second_review_unavailable",
+                    if independent_required {
+                        "independent_review_required"
+                    } else {
+                        "second_review_unavailable"
+                    },
                     None,
                     None,
                 )?;
@@ -2284,6 +2432,7 @@ impl Scheduler {
         review_channel: &'static str,
         review_attempt_no: u32,
         read_only_diagnosis: bool,
+        reserve_fallback: bool,
         review_worktree: Option<PathBuf>,
         diff_paths: BTreeMap<String, PathBuf>,
         task_cancel: &CancellationToken,
@@ -2304,12 +2453,23 @@ impl Scheduler {
         }
 
         let attempt_limit = self.attempt_limit(task, reviewer_worker);
-        let attempt_budget = attempt_limit.min(remaining);
+        let reserve = if reserve_fallback {
+            (remaining / 3).min(self.attempt_limit(task, Worker::Sol))
+        } else {
+            Duration::ZERO
+        };
+        let attempt_budget = attempt_limit.min(remaining.saturating_sub(reserve));
         let now_review = self.now_utc();
         let attempt_deadline = now_review
             + chrono::TimeDelta::from_std(attempt_budget)
                 .unwrap_or_else(|_| chrono::TimeDelta::seconds(1));
         let breaker_key = BreakerKey::for_worker(reviewer_worker, &self.config);
+        let mut review_task = task.clone();
+        review_task.candidate_oid = Some(candidate_oid.to_owned());
+        review_task.brief.access = Access::Read;
+        review_task.brief.kind = "review".to_owned();
+        review_task.brief.interaction_policy = Some(InteractionPolicy::NoPrompt);
+        review_task.brief.allowed_globs = Vec::new();
 
         let (attempt_id, permit) = {
             let mut store = self.store.lock().expect("store lock");
@@ -2327,7 +2487,7 @@ impl Scheduler {
                 review_attempt_no,
                 "review",
                 reviewer_worker.as_str(),
-                self.worker_effort(task, reviewer_worker),
+                self.worker_effort(&review_task, reviewer_worker),
                 attempt_deadline,
             )?
             else {
@@ -2348,14 +2508,18 @@ impl Scheduler {
             store.finish_attempt_with_ledger(
                 &attempt_id,
                 "failed",
-                "circuit_open",
+                if last_failure_class == Some(FailureClass::PaymentRequired402) {
+                    "payment_circuit_open"
+                } else {
+                    "circuit_open"
+                },
                 None,
                 &attempt_ledger(
                     task,
                     (reviewer_worker, "review"),
                     now_done,
                     0,
-                    "failed",
+                    "blocked",
                     last_failure_class,
                     None,
                 ),
@@ -2363,19 +2527,13 @@ impl Scheduler {
             return Ok(ReviewAttemptResult::Unavailable { now_done });
         }
 
-        let mut review_task = task.clone();
-        review_task.candidate_oid = Some(candidate_oid.to_owned());
-        review_task.brief.access = Access::Read;
-        review_task.brief.kind = "review".to_owned();
-        review_task.brief.interaction_policy = Some(InteractionPolicy::NoPrompt);
-        review_task.brief.allowed_globs = Vec::new();
         let blockers = if task.brief.auto_merge.is_some() {
             ",\"blockers\":[\"describe each blocking finding, or use an empty array\"]"
         } else {
             ""
         };
         review_task.brief.objective = format!(
-            "Heterogeneous read-only second review (trigger: {trigger}) for task {} candidate_oid {candidate_oid}. Return JSON {{\"verdict\":\"pass|changes_requested|inconclusive\",\"candidate_oid\":\"{candidate_oid}\"{blockers}}}.\nOriginal objective: {}",
+            "Read-only second review via {review_channel} (trigger: {trigger}) for task {} candidate_oid {candidate_oid}. Return JSON {{\"verdict\":\"pass|changes_requested|inconclusive\",\"candidate_oid\":\"{candidate_oid}\"{blockers}}}.\nOriginal objective: {}",
             task.id, task.brief.objective
         );
 
@@ -2393,15 +2551,27 @@ impl Scheduler {
             cancel: task_cancel.child_token(),
         };
 
-        let (outcome, duration_ms) = self.run_worker_attempt(req).await;
+        let Some((outcome, duration_ms)) = self
+            .run_worker_attempt(req, &attempt_id, revision, true)
+            .await?
+        else {
+            return Ok(
+                if task_cancel.is_cancelled()
+                    || self.remaining_until_opt(task.deadline_at).is_zero()
+                {
+                    ReviewAttemptResult::Settled
+                } else {
+                    ReviewAttemptResult::Unavailable {
+                        now_done: self.now_utc(),
+                    }
+                },
+            );
+        };
 
         match outcome {
             AttemptOutcome::Canceled { session_id, usage } => {
                 let now_done = self.now_utc();
                 let mut store = self.store.lock().expect("store lock");
-                if permit == BreakerPermit::HalfOpenProbe {
-                    let _ = store.release_probe_lease(&breaker_key, &attempt_id, now_done);
-                }
                 store.finish_attempt_with_ledger(
                     &attempt_id,
                     "canceled",
@@ -2435,13 +2605,6 @@ impl Scheduler {
             } => {
                 let now_done = self.now_utc();
                 let mut store = self.store.lock().expect("store lock");
-                let _ = store.record_breaker_failure(
-                    &breaker_key,
-                    FailureClass::Timeout,
-                    None,
-                    &self.config.breaker,
-                    now_done,
-                )?;
                 store.finish_attempt_with_ledger(
                     &attempt_id,
                     "timed_out",
@@ -2458,7 +2621,9 @@ impl Scheduler {
                     ),
                 )?;
                 if self.remaining_until_opt(task.deadline_at).is_zero()
-                    || (kind != Some(CommandTimeout::Idle) && remaining <= attempt_limit)
+                    || (!reserve_fallback
+                        && kind != Some(CommandTimeout::Idle)
+                        && remaining <= attempt_limit)
                 {
                     let _ = try_transition(
                         &mut store,
@@ -2476,19 +2641,11 @@ impl Scheduler {
             }
             AttemptOutcome::ChannelFault {
                 failure_class,
-                retry_after_s,
                 usage,
                 ..
             } => {
                 let now_done = self.now_utc();
                 let mut store = self.store.lock().expect("store lock");
-                let _ = store.record_breaker_failure(
-                    &breaker_key,
-                    failure_class,
-                    retry_after_s,
-                    &self.config.breaker,
-                    now_done,
-                )?;
                 store.finish_attempt_with_ledger(
                     &attempt_id,
                     "failed",
@@ -2514,7 +2671,6 @@ impl Scheduler {
             } => {
                 let now_done = self.now_utc();
                 let mut store = self.store.lock().expect("store lock");
-                store.record_breaker_success(&breaker_key, now_done)?;
                 store.finish_attempt_with_ledger(
                     &attempt_id,
                     "completed",
@@ -2587,8 +2743,15 @@ impl Scheduler {
             let Some(expected_oid) = parent.candidate_oid.as_deref() else {
                 continue;
             };
-            let (recorded_verdict, next_state, reason_code) =
-                evaluate_parsed_review(parsed.clone(), expected_oid);
+            let required = store
+                .get_second_review_meta(&parent.id)?
+                .is_some_and(|m| independent_review_required(&m.trigger));
+            let (recorded_verdict, next_state, reason_code) = evaluate_review_evidence(
+                parsed.clone(),
+                expected_oid,
+                required,
+                reviewer != select_primary_worker(&parent) && evidence_id.is_some(),
+            );
             store.record_review_run(
                 &parent.id,
                 expected_oid,
@@ -2710,6 +2873,35 @@ enum ReviewAttemptResult {
         parsed: Option<crate::acceptance::ParsedReviewVerdict>,
         evidence_id: Option<String>,
     },
+}
+
+fn independent_review_required(trigger: &str) -> bool {
+    trigger.starts_with("high_risk_")
+        || matches!(
+            trigger,
+            "public_api_changed"
+                | "api_unknown"
+                | "api_signal_unavailable"
+                | "binary_or_missing_diff_stats"
+        )
+}
+
+fn evaluate_review_evidence(
+    parsed: Option<crate::acceptance::ParsedReviewVerdict>,
+    oid: &str,
+    independent_required: bool,
+    evidence: bool,
+) -> (&'static str, ExecutionState, &'static str) {
+    let verdict = evaluate_parsed_review(parsed, oid);
+    if independent_required && verdict.0 == "pass" && !evidence {
+        (
+            "inconclusive",
+            ExecutionState::NeedsBrain,
+            "review_evidence_missing",
+        )
+    } else {
+        verdict
+    }
 }
 
 fn evaluate_parsed_review(

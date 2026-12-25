@@ -558,7 +558,8 @@ async fn write_faults_stay_on_sol_and_preserve_permission_blockers() {
             FailureClass::Timeout => "timeout",
             FailureClass::Disconnected => "disconnected",
             FailureClass::RateLimited429 => "rate_limited",
-            FailureClass::ExecutionError | FailureClass::PaymentRequired402 => "worker_crash",
+            FailureClass::PaymentRequired402 => "payment_required_402",
+            FailureClass::ExecutionError => "worker_crash",
             _ => unreachable!(),
         };
         assert_eq!(snap.reason_code, expected_reason);

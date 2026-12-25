@@ -12,7 +12,7 @@ use crate::domain::{
     failure_taxonomy::sanitize_reason_summary, is_identifier, TaskBrief, WorkerUsage,
 };
 
-use super::{read_ledger_usage, StoreError};
+use super::{is_wait_stage, ledger_stage, parse_utc, read_ledger_usage, StoreError};
 
 pub(super) struct TerminalEventLog {
     path: PathBuf,
@@ -150,24 +150,95 @@ fn terminal_event(conn: &Connection, task_id: &str) -> Result<Value, StoreError>
         _ => (None, None, None),
     };
 
+    let (created,ended,first,repairs): (String,String,Option<String>,u32) = conn.query_row(
+        "SELECT created_at, updated_at, (SELECT MIN(started_at) FROM attempts WHERE task_id = tasks.id AND stage='execute'), quality_repairs FROM tasks WHERE id = ?1",
+        [task_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?;
+    let queue = first
+        .as_deref()
+        .map(|s| -> Result<i64, StoreError> {
+            Ok(
+                (parse_utc(s, "started_at")? - parse_utc(&created, "created_at")?)
+                    .num_milliseconds()
+                    .max(0),
+            )
+        })
+        .transpose()?;
+    let mut timings = std::collections::BTreeMap::from([
+        ("execute", 0_u64),
+        ("verify", 0),
+        ("review", 0),
+        ("execute_queue", 0),
+        ("review_queue", 0),
+        ("recovery_gap", 0),
+    ]);
+    let mut metrics = Vec::new();
+    let mut queue_timeouts = std::collections::BTreeMap::<&str, u64>::new();
+    let mut blocked_attempts = 0u64;
     let mut duration_ms = 0_u64;
     let mut usage = WorkerUsage::default();
     let mut stmt = conn.prepare(
-        "SELECT duration_ms, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, cost_usd
-         FROM ledger_entries WHERE object_type = 'task' AND object_id = ?1",
+        "SELECT duration_ms, input_tokens, cached_input_tokens, output_tokens, reasoning_tokens, cost_usd, stage, channel, outcome, failure_class
+         FROM ledger_entries WHERE object_type = 'task' AND object_id = ?1 ORDER BY seq",
     )?;
     let rows = stmt.query_map(params![task_id], |row| {
-        Ok((row.get::<_, i64>(0)?, read_ledger_usage(row, 1)?))
+        Ok((
+            row.get::<_, i64>(0)?,
+            read_ledger_usage(row, 1)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
+            row.get::<_, String>(8)?,
+            row.get::<_, Option<String>>(9)?,
+        ))
     })?;
     for row in rows {
-        let (duration, attempt_usage) = row?;
-        duration_ms = duration_ms.saturating_add(u64::try_from(duration).unwrap_or_default());
+        let (duration, attempt_usage, stage, channel, result, failure) = row?;
+        let stage = ledger_stage(&stage, failure.as_deref());
+        if result == "blocked" {
+            blocked_attempts += 1;
+        }
+        if result == "timed_out" {
+            match stage {
+                "review_queue" => *queue_timeouts.entry("review_queue").or_default() += 1,
+                "execute_queue" => *queue_timeouts.entry("execute_queue").or_default() += 1,
+                _ => {}
+            }
+        }
+        let duration = u64::try_from(duration).unwrap_or_default();
+        if let Some(ms) = timings.get_mut(stage) {
+            *ms = ms.saturating_add(duration);
+        }
+        if !is_wait_stage(stage) {
+            duration_ms = duration_ms.saturating_add(duration);
+        }
+        if matches!(stage, "execute" | "review")
+            && matches!(channel.as_str(), "sol" | "hydrogen")
+            && result != "blocked"
+        {
+            metrics.push(json!({
+                "stage":stage, "worker":channel, "duration_ms":duration,
+                "outcome": if is_identifier(&result) {result.as_str()} else {"unknown"},
+                "failure_class":failure.filter(|s| is_identifier(s)),
+                "input_tokens":attempt_usage.input_tokens, "cached_input_tokens":attempt_usage.cached_input_tokens,
+                "output_tokens":attempt_usage.output_tokens, "reasoning_tokens":attempt_usage.reasoning_tokens,
+                "cost_usd":attempt_usage.cost_usd,
+            }));
+        }
         usage.add(&attempt_usage);
     }
 
     let mut checks = super::read_check_runs(conn, task_id)?;
     checks.retain(|id, verdict| {
-        is_identifier(id) && matches!(verdict.as_str(), "pass" | "fail" | "timeout" | "canceled")
+        is_identifier(id)
+            && matches!(
+                verdict.as_str(),
+                "pass"
+                    | "fail"
+                    | "timeout"
+                    | "canceled"
+                    | "not_run"
+                    | "output_incomplete"
+                    | "evidence_error"
+            )
     });
 
     let reason_code = if is_identifier(&reason_code) {
@@ -176,6 +247,11 @@ fn terminal_event(conn: &Connection, task_id: &str) -> Result<Value, StoreError>
         sanitize_reason_summary(&reason_code)
     };
     let mut event = json!({
+        "runtime_build": env!("ORCH_BUILD"),
+        "queue_timeouts": queue_timeouts, "blocked_attempts": blocked_attempts,
+        "created_at":created, "completed_at":ended, "access":brief.access,
+        "timing_ms":timings, "quality_repairs":repairs, "attempt_metrics":metrics,
+        "cost_usd":usage.cost_usd,
         "task_id": task_id,
         "repo_id": repo_id,
         "kind": brief.kind,
@@ -193,6 +269,7 @@ fn terminal_event(conn: &Connection, task_id: &str) -> Result<Value, StoreError>
         "reason_code": reason_code,
         "checks": checks,
     });
+    event["timing_ms"]["queue"] = json!(queue);
     if let Some(summary) = reason_summary {
         event["reason_summary"] = json!(sanitize_reason_summary(&summary));
     }
@@ -206,19 +283,31 @@ fn terminal_event(conn: &Connection, task_id: &str) -> Result<Value, StoreError>
     if let Some(signal) = api_signal.filter(|value| is_identifier(value)) {
         event["api_signal"] = json!(signal);
     }
-    let review_channel: Option<String> = conn
+    let review: Option<(Option<String>, String, String)> = conn
         .query_row(
-            "SELECT review_channel FROM review_runs
+            "SELECT review_channel,reviewer,verdict FROM review_runs
              WHERE task_id = ?1
              ORDER BY created_at DESC, rowid DESC
              LIMIT 1",
             params![task_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .optional()?
-        .flatten();
-    if let Some(ch) = review_channel.filter(|value| is_identifier(value)) {
-        event["review_channel"] = json!(ch);
+        .optional()?;
+    if let Some((channel, reviewer, verdict)) = review {
+        event["review_assurance"] = json!(crate::domain::review_assurance(
+            worker,
+            Some(&reviewer),
+            Some(&verdict),
+            channel.as_deref()
+        ));
+        if is_identifier(&verdict) {
+            event["review_verdict"] = json!(verdict);
+        }
+        if let Some(ch) = channel.filter(|value| is_identifier(value)) {
+            event["review_channel"] = json!(ch);
+        }
+    } else if brief.access == crate::domain::Access::Write {
+        event["review_assurance"] = json!("unreviewed");
     }
     Ok(event)
 }

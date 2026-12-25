@@ -40,7 +40,7 @@ impl GemLatchExecutor {
         }
     }
 
-    pub async fn execute(&self, req: AttemptRequest) -> AttemptOutcome {
+    pub async fn execute(&self, mut req: AttemptRequest) -> AttemptOutcome {
         let permit = tokio::select! {
             _ = req.cancel.cancelled() => return AttemptOutcome::canceled(),
             res = self.serial_gate.acquire() => match res {
@@ -99,7 +99,8 @@ impl GemLatchExecutor {
             task_art_dir.join(format!("gemlatch_brief_attempt_{}.txt", req.attempt_no));
         let report_path =
             task_art_dir.join(format!("gemlatch_report_attempt_{}.md", req.attempt_no));
-        let brief_body = build_gemlatch_brief(&req);
+        let marker = format!("Orch attempt: {}", uuid::Uuid::new_v4());
+        let brief_body = format!("{marker}\n{}", build_gemlatch_brief(&req));
         if let Err(err) = fs::write(&brief_file, brief_body) {
             return AttemptOutcome::ChannelFault {
                 failure_class: FailureClass::ExecutionError,
@@ -114,13 +115,25 @@ impl GemLatchExecutor {
             .brief
             .interaction_policy
             .unwrap_or(self.config.runtime.interaction_policy);
-        let args = build_gemlatch_args(
+        let port = resolve_loopback_port(&self.config.workers.hydrogen.gateway_endpoint_env);
+        // Keep cleanup inside the worker budget, including the primary review's
+        // slice of the deadline. A remote delegate may outlive its local CLI.
+        let cleanup = if port.is_some() {
+            (req.timeout / 6).min(Duration::from_secs(3))
+        } else {
+            Duration::ZERO
+        };
+        req.timeout = req.timeout.saturating_sub(cleanup);
+        let mut args = build_gemlatch_args(
             &req,
             &workspace,
             &brief_file,
             &report_path,
             interaction_policy,
         );
+        if let Some(port) = port {
+            args.extend(["--port".into(), port.to_string()]);
+        }
         let spec = build_command_spec(&gemlatch_bin, &args, &workspace);
 
         let output = match run_command_in_job(spec, req.timeout, req.cancel.clone()).await {
@@ -135,13 +148,15 @@ impl GemLatchExecutor {
             }
         };
 
-        if output.canceled {
-            self.best_effort_cancel(&gemlatch_bin, &workspace, &req.task.id)
-                .await;
-            return AttemptOutcome::canceled();
-        }
-        if output.timed_out {
-            return AttemptOutcome::timed_out();
+        if output.canceled || output.timed_out {
+            if let Some(port) = port {
+                Self::best_effort_cancel(&gemlatch_bin, &workspace, port, &marker, cleanup).await;
+            }
+            return if output.canceled {
+                AttemptOutcome::canceled()
+            } else {
+                AttemptOutcome::timed_out()
+            };
         }
 
         if output.stdout_truncated || output.stderr_truncated {
@@ -210,11 +225,16 @@ impl GemLatchExecutor {
         }
     }
 
-    async fn best_effort_cancel(&self, gemlatch_bin: &Path, workspace: &Path, task_id: &str) {
-        let Some(port) = resolve_loopback_port(&self.config.workers.hydrogen.gateway_endpoint_env)
-        else {
+    async fn best_effort_cancel(
+        gemlatch_bin: &Path,
+        workspace: &Path,
+        port: u16,
+        marker: &str,
+        budget: Duration,
+    ) {
+        if budget.is_zero() {
             return;
-        };
+        }
         let port_str = port.to_string();
         let status_args = vec![
             "task".to_owned(),
@@ -222,12 +242,28 @@ impl GemLatchExecutor {
             "--port".to_owned(),
             port_str.clone(),
         ];
-        let _ = run_command_in_job(
+        let Ok(status) = run_command_in_job(
             build_command_spec(gemlatch_bin, &status_args, workspace),
-            Duration::from_secs(2),
+            budget / 2,
             CancellationToken::new(),
         )
-        .await;
+        .await
+        else {
+            return;
+        };
+        if status.exit_code != Some(0)
+            || status.timed_out
+            || status.canceled
+            || status.stdout_truncated
+        {
+            return;
+        }
+        let Ok(snapshot) = serde_json::from_slice::<serde_json::Value>(&status.stdout) else {
+            return;
+        };
+        let Some(task_id) = owned_active_task(&snapshot, marker) else {
+            return;
+        };
 
         let cancel_args = vec![
             "task".to_owned(),
@@ -238,11 +274,31 @@ impl GemLatchExecutor {
         ];
         let _ = run_command_in_job(
             build_command_spec(gemlatch_bin, &cancel_args, workspace),
-            Duration::from_secs(3),
+            budget / 2,
             CancellationToken::new(),
         )
         .await;
     }
+}
+
+// The gateway generates its own task ID. Never cancel the latest task solely
+// because it is active or because its workspace matches the reviewed repo.
+fn owned_active_task<'a>(status: &'a serde_json::Value, marker: &str) -> Option<&'a str> {
+    let task = &status["latest"]["task"];
+    let id = task["task_id"].as_str()?;
+    if !id.starts_with("task_")
+        || id.len() > 128
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || task["prompt"].as_str()?.lines().next()? != marker
+        || !matches!(task["status"].as_str()?, "pending" | "claimed" | "running")
+    {
+        return None;
+    }
+    status["active_task_ids"]
+        .as_array()?
+        .iter()
+        .any(|v| v.as_str() == Some(id))
+        .then_some(id)
 }
 
 pub fn build_gemlatch_args(
@@ -336,4 +392,55 @@ fn build_gemlatch_brief(req: &AttemptRequest) -> String {
         body.push_str(&format!("\nContext / Fault Feedback:\n{fb}\n"));
     }
     body
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn snapshot() -> serde_json::Value {
+        json!({"active_task_ids":["task_123"], "latest":{"task":{
+            "task_id":"task_123", "status":"running", "prompt":"Orch attempt: sample\nTask ID: local_1"
+        }}})
+    }
+
+    #[test]
+    fn cancel_requires_an_active_remote_id_bound_to_this_attempt() {
+        let mut s = snapshot();
+        assert_eq!(
+            owned_active_task(&s, "Orch attempt: sample"),
+            Some("task_123")
+        );
+        assert_eq!(owned_active_task(&s, "Orch attempt: other"), None);
+        s["active_task_ids"] = json!(["task_456"]);
+        assert_eq!(owned_active_task(&s, "Orch attempt: sample"), None);
+        s = snapshot();
+        s["latest"]["task"]["status"] = json!("completed");
+        assert_eq!(owned_active_task(&s, "Orch attempt: sample"), None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn only_the_matching_gateway_attempt_receives_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("fake.cmd");
+        let log = tmp.path().join("cancel.txt");
+        fs::write(&bin, format!("@echo off\r\nif \"%2\"==\"status\" echo {}\r\nif \"%2\"==\"cancel\" echo %* >cancel.txt\r\nexit /b 0\r\n",snapshot())).unwrap();
+        for marker in ["Orch attempt: other", "Orch attempt: sample"] {
+            assert!(!log.exists());
+            GemLatchExecutor::best_effort_cancel(
+                &bin,
+                tmp.path(),
+                4321,
+                marker,
+                Duration::from_secs(3),
+            )
+            .await;
+        }
+        assert_eq!(
+            fs::read_to_string(log).unwrap().trim(),
+            "task cancel --port 4321 task_123"
+        );
+    }
 }

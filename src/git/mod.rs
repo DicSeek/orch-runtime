@@ -109,7 +109,11 @@ fn git_identity_env() -> BTreeMap<String, String> {
     ])
 }
 
-async fn run_git(cwd: &Path, args: Vec<String>, with_identity: bool) -> Result<Vec<u8>, GitError> {
+pub(crate) async fn run_git(
+    cwd: &Path,
+    args: Vec<String>,
+    with_identity: bool,
+) -> Result<Vec<u8>, GitError> {
     let out = git_output(cwd, &args, with_identity).await?;
     if !out.success() {
         return Err(git_failure(&args, &out));
@@ -543,6 +547,34 @@ struct WorktreeCleanupEvidence {
     git_file: String,
 }
 
+// A failed Git removal can leave protected build directories behind. Check
+// that we can enumerate the entire remainder before deleting any siblings.
+// This is a preflight only. A concurrent change can still make removal fail.
+fn check_detached_tree(root: &Path) -> Result<(), GitError> {
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            #[cfg(windows)]
+            let link = {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            };
+            #[cfg(not(windows))]
+            let link = metadata.is_symlink();
+            if link {
+                return Err(GitError::InvalidPath(entry.path().display().to_string()));
+            }
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn remove_owned_worktree(
     repo_root: &Path,
     worktree_root: &Path,
@@ -647,6 +679,7 @@ async fn remove_owned_worktree(
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 _ => return Err(invalid_path()),
             }
+            check_detached_tree(worktree_path)?;
             fs::remove_dir_all(worktree_path)?;
         }
     } else if exists {

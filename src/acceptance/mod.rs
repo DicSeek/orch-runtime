@@ -21,6 +21,7 @@ use crate::{
     submission::{ADHOC_CARGO_CHECK, ADHOC_DIFF_CHECK},
 };
 
+mod adhoc;
 const BUILTIN_FORBIDDEN_PATHS: [&str; 2] = [".git", ".git/**"];
 
 pub struct RealAcceptanceRunner {
@@ -79,6 +80,7 @@ impl AcceptanceRunner for RealAcceptanceRunner {
             };
 
             let adhoc = is_adhoc_ref(&repo_cfg.target_ref);
+            let mut changed = Vec::new();
             let worktree_path = if task.brief.access == crate::domain::Access::Read && !adhoc {
                 checks_summary.insert("diff_scope".to_owned(), "pass".to_owned());
                 if task.brief.checks.is_empty()
@@ -125,6 +127,7 @@ impl AcceptanceRunner for RealAcceptanceRunner {
                     };
                 }
                 checks_summary.insert("diff_scope".to_owned(), "pass".to_owned());
+                changed = initial_changes;
                 wt
             };
 
@@ -164,7 +167,78 @@ impl AcceptanceRunner for RealAcceptanceRunner {
                 }
             }
 
+            let mut checks = Vec::new();
             for check_id in &selected_checks {
+                let Some((program, args)) = repo_cfg
+                    .checks
+                    .get(check_id)
+                    .and_then(|argv| argv.split_first())
+                else {
+                    checks_summary.insert(check_id.clone(), "fail".to_owned());
+                    return AcceptanceOutcome {
+                        passed: false,
+                        checks_summary,
+                        failure_feedback: Some(format!("unregistered check ID: {check_id}")),
+                        diff_stats: None,
+                    };
+                };
+                let mut spec = CommandSpec::new(program, args.to_vec(), &worktree_path);
+                spec.env_allowlist = self.config.runtime.acceptance_env_allowlist.clone();
+                if let Some(target_dir) = &repo_cfg.cargo_target_dir {
+                    spec.env.insert(
+                        "CARGO_TARGET_DIR".to_owned(),
+                        target_dir.to_string_lossy().into_owned(),
+                    );
+                }
+                checks.push((check_id.clone(), spec));
+            }
+            if adhoc && task.brief.access == crate::domain::Access::Write {
+                let plan = match adhoc::plan(&worktree_path, &task.base_oid, &changed).await {
+                    Ok(plan) => plan,
+                    Err(reason) => {
+                        checks_summary.insert("project_checks".into(), "fail".into());
+                        return AcceptanceOutcome {
+                            passed: false,
+                            checks_summary,
+                            failure_feedback: Some(reason),
+                            diff_stats: None,
+                        };
+                    }
+                };
+                checks_summary.extend(plan.skipped);
+                for (id, mut spec) in plan.commands {
+                    spec.env_allowlist = Some(
+                        self.config
+                            .runtime
+                            .acceptance_env_allowlist
+                            .clone()
+                            .unwrap_or_else(adhoc::default_env),
+                    );
+                    checks.push((id, spec));
+                }
+                if checks.is_empty() && !checks_summary.values().any(|v| v == "not_run") {
+                    checks_summary.insert("functional_tests".into(), "not_run".into());
+                }
+            }
+            let ran_checks = !checks.is_empty();
+            let checked_files =
+                if adhoc && ran_checks && task.brief.access == crate::domain::Access::Write {
+                    match adhoc::candidate_files(&worktree_path, &changed) {
+                        Ok(files) => Some(files),
+                        Err(reason) => {
+                            checks_summary.insert("project_checks".into(), "fail".into());
+                            return AcceptanceOutcome {
+                                passed: false,
+                                checks_summary,
+                                failure_feedback: Some(reason),
+                                diff_stats: None,
+                            };
+                        }
+                    }
+                } else {
+                    None
+                };
+            for (check_id, spec) in checks {
                 if cancel.is_cancelled() {
                     checks_summary.insert(check_id.clone(), "canceled".to_owned());
                     return AcceptanceOutcome {
@@ -187,40 +261,12 @@ impl AcceptanceRunner for RealAcceptanceRunner {
                     };
                 }
 
-                let Some(argv) = repo_cfg.checks.get(check_id) else {
-                    checks_summary.insert(check_id.clone(), "fail".to_owned());
-                    return AcceptanceOutcome {
-                        passed: false,
-                        checks_summary,
-                        failure_feedback: Some(format!("unregistered check ID: {check_id}")),
-                        diff_stats: None,
-                    };
-                };
-
-                let Some((program, args)) = argv.split_first() else {
-                    checks_summary.insert(check_id.clone(), "fail".to_owned());
-                    return AcceptanceOutcome {
-                        passed: false,
-                        checks_summary,
-                        failure_feedback: Some(format!("empty argv for check ID: {check_id}")),
-                        diff_stats: None,
-                    };
-                };
-
-                let mut spec = CommandSpec::new(program, args.to_vec(), &worktree_path);
-                spec.env_allowlist = self.config.runtime.acceptance_env_allowlist.clone();
-                if let Some(target_dir) = &repo_cfg.cargo_target_dir {
-                    spec.env.insert(
-                        "CARGO_TARGET_DIR".to_owned(),
-                        target_dir.to_string_lossy().into_owned(),
-                    );
-                }
-
+                let cwd = spec.cwd.clone();
                 let output = run_command_in_job(spec, remaining, cancel.clone()).await;
                 if let Ok(out) = &output {
                     let mut evidence = out.evidence();
                     evidence["check_id"] = serde_json::json!(check_id);
-                    evidence["cwd"] = serde_json::json!(worktree_path);
+                    evidence["cwd"] = serde_json::json!(cwd);
                     evidence["stdout_excerpt"] =
                         serde_json::json!(crate::executors::sanitize_and_bound(
                             &String::from_utf8_lossy(&out.stdout),
@@ -359,7 +405,18 @@ impl AcceptanceRunner for RealAcceptanceRunner {
                     diff_stats: None,
                 };
             }
-            if adhoc && !selected_checks.is_empty() {
+            if let Some(before) = checked_files {
+                let result = adhoc::candidate_files(&worktree_path, &post_changes);
+                if result.as_ref() != Ok(&before) {
+                    checks_summary.insert("candidate_consistency".into(), "fail".into());
+                    return AcceptanceOutcome {
+                        passed:false, checks_summary, diff_stats:None,
+                        failure_feedback:Some(result.err().unwrap_or_else(|| "project checks modified candidate files; configure non-mutating checks or ignore generated output".into())),
+                    };
+                }
+                checks_summary.insert("candidate_consistency".into(), "pass".into());
+            }
+            if adhoc && ran_checks {
                 if let Err(err) = verify_whitespace(
                     &worktree_path,
                     &task.base_oid,
@@ -385,7 +442,7 @@ impl AcceptanceRunner for RealAcceptanceRunner {
             let changed_paths: Vec<String> = post_changes
                 .into_iter()
                 .filter(|c| c.kind != crate::git::ChangeKind::Ignored)
-                .map(|c| c.path)
+                .flat_map(|c| std::iter::once(c.path).chain(c.old_path))
                 .collect();
             if let Ok(mut map) = self.last_paths.lock() {
                 map.insert(task.id.clone(), changed_paths);
@@ -521,7 +578,7 @@ pub(crate) fn evaluate_second_review_trigger_with_api_risk(
     })
 }
 
-fn matched_high_risk_path(changed_paths: &[String]) -> Option<String> {
+pub(crate) fn matched_high_risk_path(changed_paths: &[String]) -> Option<String> {
     const RULES: [(&str, &[&str]); 7] = [
         ("high_risk_security", &["security"]),
         ("high_risk_auth", &["auth", "authn", "authz"]),

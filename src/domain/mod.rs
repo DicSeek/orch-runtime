@@ -482,6 +482,8 @@ pub struct Receipt {
     pub reason_code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_action: Option<String>,
     pub event_seq: u64,
     pub acceptance: Acceptance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -535,6 +537,8 @@ pub struct DiffSummary {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct ReviewSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assurance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_channel: Option<String>,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -543,6 +547,25 @@ pub struct ReviewSummary {
     pub trigger: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_oid: Option<String>,
+}
+
+pub(crate) fn review_assurance(
+    author: Option<&str>,
+    reviewer: Option<&str>,
+    verdict: Option<&str>,
+    channel: Option<&str>,
+) -> &'static str {
+    if !matches!(verdict, Some("pass" | "changes_requested")) {
+        return "unreviewed";
+    }
+    if channel == Some("sol_fallback") {
+        return "same_channel";
+    }
+    match (author, reviewer) {
+        (Some(a), Some(b)) if a == b => "same_channel",
+        (Some("sol"), Some("hydrogen")) | (Some("hydrogen"), Some("sol")) => "independent",
+        _ => "unknown",
+    }
 }
 
 #[derive(Debug, Error)]
@@ -568,6 +591,7 @@ impl Receipt {
             finalize_state: self.finalize_state,
             reason_code: self.reason_code.clone(),
             reason_summary: None,
+            recommended_action: None,
             event_seq: self.event_seq,
             acceptance: self.acceptance,
             decision_token: self.decision_token.clone(),
@@ -587,6 +611,18 @@ impl Receipt {
             return Err(ReceiptError::RequiredFieldsTooLarge { max_bytes });
         }
 
+        receipt.reason_summary = self.reason_summary.clone();
+        if !update_if_fits(&receipt, &mut json, max_bytes)? {
+            receipt.reason_summary = None;
+        }
+        receipt.recommended_action = self.recommended_action.clone();
+        if !update_if_fits(&receipt, &mut json, max_bytes)? {
+            receipt.recommended_action = None;
+        }
+        receipt.second_review = self.second_review.clone();
+        if !update_if_fits(&receipt, &mut json, max_bytes)? {
+            receipt.second_review = None;
+        }
         for (name, id) in &self.artifacts {
             if name.len().saturating_add(id.len()) > max_bytes {
                 continue;
@@ -611,10 +647,6 @@ impl Receipt {
         receipt.diff = self.diff.clone();
         if !update_if_fits(&receipt, &mut json, max_bytes)? {
             receipt.diff = None;
-        }
-        receipt.second_review = self.second_review.clone();
-        if !update_if_fits(&receipt, &mut json, max_bytes)? {
-            receipt.second_review = None;
         }
         receipt.api_signal = self.api_signal.clone();
         if !update_if_fits(&receipt, &mut json, max_bytes)? {
@@ -729,18 +761,24 @@ impl GraphSpec {
             }
         }
 
-        let mut in_degree: HashMap<&str, usize> = self
-            .nodes
-            .iter()
-            .map(|n| (n.node_id.as_str(), 0usize))
-            .collect();
-        let mut adj: HashMap<&str, Vec<&str>> = self
-            .nodes
-            .iter()
-            .map(|n| (n.node_id.as_str(), Vec::new()))
-            .collect();
+        // A review consumes a candidate before its parent is ready. Splitting
+        // these phases also catches indirect cycles through other reviewers.
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum Phase<'a> {
+            Candidate(&'a str),
+            Ready(&'a str),
+        }
+        use Phase::{Candidate, Ready};
+        let mut in_degree = HashMap::new();
+        let mut adj = HashMap::new();
+        let mut edge = |from, to| {
+            adj.entry(from).or_insert_with(Vec::new).push(to);
+            in_degree.entry(from).or_insert(0usize);
+            *in_degree.entry(to).or_insert(0usize) += 1;
+        };
 
         for node in &self.nodes {
+            edge(Candidate(&node.node_id), Ready(&node.node_id));
             let mut declared_deps: BTreeSet<&str> = BTreeSet::new();
 
             for dep in &node.depends_on {
@@ -800,6 +838,12 @@ impl GraphSpec {
                         "self-dependency is not allowed",
                     ));
                 }
+                if declared_deps.contains(review_of.as_str()) {
+                    return Err(ValidationError::new(
+                        "depends_on",
+                        "review_of already provides the candidate dependency; remove its target from depends_on",
+                    ));
+                }
                 let Some(target) = node_map.get(review_of.as_str()) else {
                     return Err(ValidationError::new(
                         "review_of",
@@ -831,26 +875,26 @@ impl GraphSpec {
             }
 
             for dep in declared_deps {
-                adj.get_mut(dep)
-                    .expect("dep in adj")
-                    .push(node.node_id.as_str());
-                *in_degree
-                    .get_mut(node.node_id.as_str())
-                    .expect("node in deg") += 1;
+                if node.review_of.as_deref() == Some(dep) {
+                    edge(Candidate(dep), Candidate(&node.node_id));
+                    edge(Ready(&node.node_id), Ready(dep));
+                } else {
+                    edge(Ready(dep), Candidate(&node.node_id));
+                }
             }
         }
 
         // Kahn's algorithm for cycle detection
-        let mut queue: VecDeque<&str> = in_degree
+        let mut queue: VecDeque<_> = in_degree
             .iter()
             .filter_map(|(&id, &deg)| if deg == 0 { Some(id) } else { None })
             .collect();
         let mut visited = 0usize;
         while let Some(u) = queue.pop_front() {
             visited += 1;
-            if let Some(neighbors) = adj.get(u) {
+            if let Some(neighbors) = adj.get(&u) {
                 for &v in neighbors {
-                    let deg = in_degree.get_mut(v).expect("v in deg");
+                    let deg = in_degree.get_mut(&v).expect("v in deg");
                     *deg -= 1;
                     if *deg == 0 {
                         queue.push_back(v);
@@ -858,7 +902,7 @@ impl GraphSpec {
                 }
             }
         }
-        if visited != self.nodes.len() {
+        if visited != in_degree.len() {
             return Err(ValidationError::new("nodes", "graph contains a cycle"));
         }
 

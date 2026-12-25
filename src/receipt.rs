@@ -249,10 +249,20 @@ async fn collect_task(
         }
     }
 
-    let review = store.get_latest_review_run(&task.id).ok().flatten();
+    let worker = store.latest_attempt_worker(&task.id)?;
+    let review = store.get_latest_review_run(&task.id)?;
     let meta = store.get_second_review_meta(&task.id).ok().flatten();
     let second_review = if let Some(run) = review {
         Some(ReviewSummary {
+            assurance: Some(
+                crate::domain::review_assurance(
+                    worker.map(|w| w.as_str()),
+                    Some(run.reviewer.as_str()),
+                    Some(&run.verdict),
+                    run.review_channel.as_deref(),
+                )
+                .into(),
+            ),
             status: run.verdict,
             worker: Some(run.reviewer),
             trigger: meta.as_ref().map(|m| m.trigger.clone()),
@@ -263,6 +273,7 @@ async fn collect_task(
         })
     } else if task.brief.access == Access::Write && task.execution_state == ExecutionState::Ready {
         Some(ReviewSummary {
+            assurance: Some("unreviewed".into()),
             status: "not_required".to_owned(),
             worker: None,
             trigger: None,
@@ -271,6 +282,7 @@ async fn collect_task(
         })
     } else {
         meta.map(|meta| ReviewSummary {
+            assurance: Some("unreviewed".into()),
             status: "inconclusive".to_owned(),
             worker: Some(meta.reviewer),
             trigger: Some(meta.trigger),
@@ -283,20 +295,26 @@ async fn collect_task(
     } else {
         None
     };
+    let reason_summary = store
+        .get_task_reason_summary(&task.id)?
+        .map(|summary| sanitize_reason_summary(&summary));
+    let recommended_action = crate::domain::failure_taxonomy::recommended_action(
+        reason_summary.as_deref().unwrap_or(&task.reason_code),
+    )
+    .map(str::to_owned);
     let mut receipt = Receipt {
         schema_version: SCHEMA_VERSION,
         id: task.id.clone(),
         execution_state: task.execution_state,
         finalize_state: task.finalize_state,
         reason_code: task.reason_code,
-        reason_summary: store
-            .get_task_reason_summary(&task.id)?
-            .map(|summary| sanitize_reason_summary(&summary)),
+        reason_summary,
+        recommended_action,
         event_seq: task.last_event_seq,
         acceptance,
         decision_token: Some(token),
         merge,
-        worker: store.latest_attempt_worker(&task.id).ok().flatten(),
+        worker,
         effort_source: store.latest_attempt_effort_source(&task.id)?,
         quality_repairs: Some(task.quality_repairs),
         checks: store.list_check_runs(&task.id).unwrap_or_default(),

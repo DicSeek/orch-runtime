@@ -26,7 +26,7 @@ use crate::{
 };
 
 #[derive(Debug, Parser)]
-#[command(name = "orch", about = "OrchRuntime CLI and MCP server")]
+#[command(name = "orch", version = env!("ORCH_BUILD"), about = "OrchRuntime CLI and MCP server")]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
@@ -34,6 +34,11 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Parse and validate configuration without opening the ledger or contacting workers.
+    CheckConfig {
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Connect MCP stdio to the background scheduler.
     Serve {
         #[arg(long)]
@@ -110,6 +115,22 @@ pub struct RunArgs {
 
 pub async fn run_cli() -> ExitCode {
     match Cli::parse().command {
+        Commands::CheckConfig { config } => match Config::load(config) {
+            Ok(cfg) => {
+                println!(
+                    "{}",
+                    json!({"valid":true, "schema_version":cfg.schema_version,
+                    "build": env!("ORCH_BUILD"), "second_review":cfg.runtime.second_review,
+                    "registered_repositories": cfg.repos.len()})
+                );
+                ExitCode::SUCCESS
+            }
+            // A TOML parser error can contain source lines from private configuration.
+            Err(_) => stderr_error(
+                "invalid_config",
+                "Cannot load configuration. Check the file path, TOML syntax and runtime settings.",
+            ),
+        },
         Commands::Serve { config, stdio: _ } => run_serve(&config).await,
         Commands::Run(args) => run_submission(args).await,
         Commands::Wait {
@@ -681,7 +702,11 @@ mod tests {
     #[test]
     fn scheduler_command_is_public_and_resident_is_opt_in() {
         let help = Cli::command().render_help().to_string();
-        assert!(help.contains("scheduler  Run the scheduler in the foreground"));
+        assert!(help.lines().any(|line| line
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .starts_with("scheduler Run the scheduler in the foreground")));
 
         let default = Cli::try_parse_from(["orch", "scheduler", "--config", "orch.toml"])
             .expect("scheduler command without resident flag");
