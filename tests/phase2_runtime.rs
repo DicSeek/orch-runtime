@@ -124,6 +124,8 @@ if ($env:ORCH_PHASE2_FINALIZE_GATE -and $PWD.Path -match '\\_integ_') {
     [IO.File]::WriteAllText("$env:ORCH_PHASE2_FINALIZE_GATE.started", 'ready')
     while (!(Test-Path -LiteralPath $env:ORCH_PHASE2_FINALIZE_GATE)) { Start-Sleep -Milliseconds 30 }
 }
+if (!(Test-Path -LiteralPath 'work.txt')) { exit 1 }
+Write-Output 'ORCH_TESTS_PASSED=1'
 "#).unwrap();
         let config = root.join("orch.toml");
         let repos = if registered {
@@ -1218,6 +1220,13 @@ async fn standalone_graph_wait_recovers_applied_cas_and_retries_leased_cleanup()
 fn database_configuration_owner_rejects_stale_clients_and_retires_removed_repos() {
     let fx = Fixture::new(true);
     fx.start_test_scheduler(&fx.command("serve"));
+    let binding = || {
+        fx.command("check-config")
+            .arg("--check-ledger")
+            .output()
+            .unwrap()
+    };
+    assert!(binding().status.success());
     let mut old_mcp = Mcp::start(&fx);
     let file = fx.manifest("registered.json", brief(Some("demo"), &[]));
     let output = fx.output(&mut fx.run("--brief-file", &file, Uuid::new_v4()));
@@ -1257,6 +1266,7 @@ fn database_configuration_owner_rejects_stale_clients_and_retires_removed_repos(
         )
         .replace("task_deadline_s = 60", "task_deadline_s = 59");
     fs::write(&fx.config, &updated_runtime).unwrap();
+    assert_eq!(binding().status.code(), Some(10));
     assert_cli_rejected(
         &fx.run("--brief-file", &file, Uuid::new_v4())
             .output()
@@ -1932,6 +1942,15 @@ async fn terminal_merge_and_discard_retry_cleanup_without_ref_updates() {
         // If another reader still holds the worktree, cleanup remains pending.
         let mut store = Store::open(&fx.db).unwrap();
         store.acquire_worktree_lease(&id).unwrap();
+        let retry = || {
+            fx.command("maint")
+                .args(["--cleanup-task", &id])
+                .output()
+                .unwrap()
+        };
+        let attempt = retry();
+        assert_eq!(attempt.status.code(), Some(10), "{attempt:?}");
+        assert!(worktree.exists());
         let cfg = Config::load(&fx.config).unwrap();
         orch_runtime::git::reconcile_finalizations(&mut store, &cfg)
             .await
@@ -1978,6 +1997,7 @@ async fn terminal_merge_and_discard_retry_cleanup_without_ref_updates() {
                 .unwrap();
             let sibling = worktree.join("a-sibling.txt");
             fs::write(&sibling, "keep").unwrap();
+            assert_eq!(retry().status.code(), Some(10));
             orch_runtime::git::reconcile_finalizations(&mut store, &cfg)
                 .await
                 .unwrap();
@@ -1989,6 +2009,10 @@ async fn terminal_merge_and_discard_retry_cleanup_without_ref_updates() {
             drop(busy);
         }
 
+        let attempt = retry();
+        assert!(attempt.status.success(), "{attempt:?}");
+        assert!(!worktree.exists());
+        assert!(!retry().status.success());
         let mcp = Mcp::start(&fx);
         let recovered = parse_receipt(&fx.collect(&id, "0"), 0);
         assert_eq!(recovered["cleanup_state"], "removed");
@@ -2075,8 +2099,8 @@ fn adhoc_languages_mixed_nested_projects_rechecked_at_merge() {
         ("py/pyproject.toml", "[project]\nname='demo'\n"),
         ("py/module.py", "answer=41\n"),
         ("py/tests/test_demo.py", "import os,unittest,module\nclass Test(unittest.TestCase):\n def test_answer(self):\n  self.assertEqual(module.answer,42)\n  self.assertNotIn('ORCH_PHASE2_TEST_SECRET',os.environ)\n"),
-        ("web/package.json",r#"{"scripts":{"pretest":"exit 1","test":"node test.js","lint":"node --check test.js","typecheck":"node --check test.js","build":"node --check test.js"}}"#),
-        ("web/test.js", "if (process.env.ORCH_PHASE2_TEST_SECRET || !require('fs').readFileSync('demo.ts','utf8').includes('42')) process.exit(1)\n"),
+        ("web/package.json",r#"{"scripts":{"pretest":"exit 1","test":"node --test test.js","lint":"node --check test.js","typecheck":"node --check test.js","build":"node --check test.js"}}"#),
+        ("web/test.js", "require('node:test')('checks candidate',()=>{if (process.env.ORCH_PHASE2_TEST_SECRET || !require('fs').readFileSync('demo.ts','utf8').includes('42')) throw Error('candidate')})\n"),
         ("web/demo.ts", "export const answer=41;\n"),
         ("other/package.json",r#"{"scripts":{"test":"exit 1"}}"#),
     ],r#"[IO.File]::WriteAllText((Join-Path $PWD 'py/module.py'), 'answer=42')
@@ -2197,7 +2221,8 @@ path = "lib.rs"
     let file = fx.manifest("cargo.json", submitted);
     let out = fx.output(&mut fx.run("--brief-file", &file, Uuid::new_v4()));
     let (id, receipt) = parse_run(&out, 0, "task_id");
-    assert_eq!(receipt["checks"]["cargo_test"], "pass");
+    assert_eq!(receipt["checks"]["cargo_test"], "not_run");
+    assert_eq!(receipt["acceptance_grade"], "C");
     assert_eq!(receipt["checks"]["git_diff_check"], "pass");
     fx.wait_stopped();
 
@@ -2311,4 +2336,119 @@ fn dag_opt_in_blocks_auto_merge_but_preserves_base_from_and_decision() {
     fx.assert_task_worktree(parent_id, false);
     fx.assert_task_worktree(child_id, false);
     mcp.close();
+}
+
+#[test]
+fn adhoc_python_unittest_only_skipped_case_requires_manual_review() {
+    let fx = Fixture::new(false);
+    let (_, receipt) = language_fixture(
+        &fx,
+        &[
+            ("main.py", "x=1\n"),
+            (
+                "tests/test_skipped.py",
+                "import unittest\n@unittest.skip('skipped')\nclass TestSkipped(unittest.TestCase):\n def test_skipped(self): self.fail()\n",
+            ),
+        ],
+        "[IO.File]::WriteAllText((Join-Path $PWD 'main.py'), 'x=2')",
+        0,
+    );
+    assert_eq!(receipt["checks"]["python_unittest"], "not_run", "{receipt}");
+    assert_eq!(receipt["acceptance"], "inconclusive");
+    assert_eq!(receipt["acceptance_grade"], "C", "{receipt}");
+    assert_eq!(receipt["execution_state"], "ready", "{receipt}");
+}
+
+#[test]
+fn adhoc_npm_node_test_only_skipped_cases_require_manual_review() {
+    let fx = Fixture::new(false);
+    let (_, receipt) = language_fixture(
+        &fx,
+        &[
+            ("demo.js", "var a=1\n"),
+            (
+                "package.json",
+                r#"{"scripts":{"test":"node --test"}}"#,
+            ),
+            (
+                "tests/skipped.test.js",
+                "const { test } = require('node:test');\ntest.skip('skipped', () => { throw new Error('must not run'); });\n",
+            ),
+        ],
+        "[IO.File]::WriteAllText((Join-Path $PWD 'demo.js'), 'var a=2')",
+        0,
+    );
+    assert_eq!(receipt["checks"]["npm_test"], "not_run", "{receipt}");
+    assert_eq!(receipt["acceptance_grade"], "C", "{receipt}");
+    assert_eq!(receipt["execution_state"], "ready", "{receipt}");
+}
+
+#[test]
+fn adhoc_pytest_only_skipped_is_not_a_pass() {
+    let installed = Command::new("python")
+        .args(["-B", "-c", "import pytest"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let fx = Fixture::new(false);
+    let (_,receipt)=language_fixture(&fx,&[("hello.py","a=1\n"),("test_hello.py","import pytest\n@pytest.mark.skip(reason='disabled')\ndef test_disabled(): assert False\n")],"[IO.File]::WriteAllText((Join-Path $PWD 'hello.py'), 'a=2')",if installed {0}else{10});
+    assert_eq!(
+        receipt["checks"]["python_pytest"],
+        if installed { "not_run" } else { "fail" }
+    );
+    assert_eq!(
+        receipt["acceptance_grade"],
+        if installed { "C" } else { "D" }
+    );
+}
+
+#[test]
+fn static_only_checks_block_automatic_integration() {
+    let fx = Fixture::new(true);
+    let before = git(&fx.repo, &["rev-parse", INTEGRATION_REF]);
+    fs::write(fx.dir.path().join("check.ps1"), "exit 0\n").unwrap();
+    let file = fx.manifest("brief.json", brief(Some("demo"), &["local"]));
+    let out = fx.output(
+        fx.run("--brief-file", &file, Uuid::new_v4())
+            .arg("--auto-merge-low-risk"),
+    );
+    let (_, receipt) = parse_run(&out, 0, "task_id");
+    assert_eq!(receipt["acceptance_grade"], "B");
+    assert_eq!(
+        receipt["auto_merge_block_reason"],
+        "functional_evidence_required"
+    );
+    assert_eq!(receipt["finalize_state"], "pending");
+    assert_eq!(git(&fx.repo, &["rev-parse", INTEGRATION_REF]), before);
+}
+
+#[test]
+fn zero_budget_prevents_calls_before_dispatch() {
+    let fx = Fixture::new(true);
+    let mut config = fs::read_to_string(&fx.config).unwrap();
+    config.push_str("\n[runtime.budget]\nunit='usd'\ndaily_limit=0.0\ntask_limit=1.0\nretry_limit=0.0\nreserve_per_call=0.1\n");
+    fs::write(&fx.config, config).unwrap();
+    let file = fx.manifest("brief.json", brief(Some("demo"), &["local"]));
+    let mut cmd = fx.run("--brief-file", &file, Uuid::new_v4());
+    let (_, r) = parse_run(&fx.output(&mut cmd), 10, "task_id");
+    assert_eq!(r["reason_summary"], "daily_budget_exceeded");
+    let e: Value =
+        serde_json::from_str(&fs::read_to_string(fx.dir.path().join("events.jsonl")).unwrap())
+            .unwrap();
+    assert_eq!(e["blocked_attempts"], 1);
+    assert_eq!(e["attempt_metrics"], json!([]));
+}
+
+#[test]
+fn sensitive_globs_preflight_avoids_the_author_call() {
+    let fx = Fixture::new(true);
+    let mut b = brief(Some("demo"), &["local"]);
+    b["allowed_globs"] = json!(["src/auth/**"]);
+    let file = fx.manifest("brief.json", b);
+    let mut cmd = fx.run("--brief-file", &file, Uuid::new_v4());
+    let (_, r) = parse_run(&fx.output(&mut cmd), 10, "task_id");
+    assert_eq!(r["reason_summary"], "reviewer_preflight_failed");
+    let e: Value =
+        serde_json::from_str(&fs::read_to_string(fx.dir.path().join("events.jsonl")).unwrap())
+            .unwrap();
+    assert_eq!(e["attempt_metrics"], json!([]));
 }

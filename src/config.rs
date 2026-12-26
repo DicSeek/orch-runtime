@@ -70,6 +70,8 @@ pub struct Config {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetConfig>,
     pub db_path: PathBuf,
     pub worktree_root: PathBuf,
     pub artifact_root: PathBuf,
@@ -106,6 +108,7 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         let defaults = TaskDefaults::default();
         Self {
+            budget: None,
             db_path: PathBuf::from("state").join("orch.sqlite3"),
             worktree_root: PathBuf::from("state").join("worktrees"),
             artifact_root: PathBuf::from("state").join("artifacts"),
@@ -128,6 +131,25 @@ impl Default for RuntimeConfig {
             tracejit_bin: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetUnit {
+    Usd,
+    MagpieCredits,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetConfig {
+    pub unit: BudgetUnit,
+    pub daily_limit: f64,
+    pub task_limit: f64,
+    pub retry_limit: f64,
+    pub reserve_per_call: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_log: Option<PathBuf>,
 }
 
 impl RuntimeConfig {
@@ -410,7 +432,8 @@ impl Config {
                 validate_repo_pattern(pattern, "repos.forbidden_paths")?;
             }
             for (check, argv) in &repo.checks {
-                if !is_identifier(check)
+                if check == crate::acceptance::evidence::FUNCTIONAL
+                    || !is_identifier(check)
                     || argv.first().is_none_or(|command| command.trim().is_empty())
                     || argv.iter().any(|argument| argument.contains('\0'))
                 {
@@ -426,6 +449,34 @@ impl Config {
 
     fn validate_runtime(&self) -> Result<(), ValidationError> {
         let runtime = &self.runtime;
+        if let Some(b) = &runtime.budget {
+            let limits = [
+                b.daily_limit,
+                b.task_limit,
+                b.retry_limit,
+                b.reserve_per_call,
+            ];
+            if limits
+                .iter()
+                .any(|x| !x.is_finite() || !(0.0..=1_000_000_000.0).contains(x))
+                || b.reserve_per_call < 0.000001
+            {
+                return Err(ValidationError::new(
+                    "runtime.budget",
+                    "invalid spending limits or reservation",
+                ));
+            }
+            match (b.unit, &b.usage_log) {
+                (BudgetUnit::Usd, None) => {}
+                (BudgetUnit::MagpieCredits, Some(p)) if p.is_absolute()
+                    && !p.to_string_lossy().starts_with(r"\\") && !p.to_string_lossy().starts_with("//")
+                    && self.workers.sol.provider == "magpie" => {}
+                _ => return Err(ValidationError::new(
+                    "runtime.budget.usage_log",
+                    "Magpie credits require the magpie provider and an absolute local usage log. USD uses worker charges.",
+                )),
+            }
+        }
         validate_task_timeouts(runtime.attempt_timeout_s, runtime.task_deadline_s)?;
         for (field, seconds) in [
             ("idle_timeout_s", runtime.idle_timeout_s),

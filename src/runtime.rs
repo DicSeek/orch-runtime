@@ -284,6 +284,25 @@ pub(crate) async fn run_maintenance(
     Ok((recovery, reconciliation))
 }
 
+pub(crate) async fn retry_task_cleanup(
+    path: &Path,
+    id: &str,
+) -> Result<crate::domain::CleanupState, RuntimeError> {
+    let (config, owner) = ConfigurationOwner::load(path)?;
+    if !config.runtime.db_path.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "database file does not exist",
+        )
+        .into());
+    }
+    let _guard = SingleInstanceGuard::acquire(&config.runtime.db_path)?;
+    let mut store = Store::open(&config.runtime.db_path)?;
+    store.require_configuration(&owner)?;
+    require_current_file(path, &owner)?;
+    Ok(git::retry_task_cleanup(&mut store, &config, id).await?)
+}
+
 async fn run_scheduler_loop(
     scheduler: &Scheduler,
     shutdown: &CancellationToken,

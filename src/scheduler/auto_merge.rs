@@ -2,14 +2,9 @@ use super::Scheduler;
 use crate::{
     acceptance::validate_changed_scope,
     domain::{Acceptance, Access, ExecutionState, SecondReview},
-    git::{
-        self,
-        mergetx_risk::{ApiRiskSignal, ChangedFile},
-        ChangedPath, INTEGRATION_REF,
-    },
+    git::{self, mergetx_risk::ApiRiskSignal, ChangedPath, INTEGRATION_REF},
     store::{AutoMergeState, StoreError, TaskRecord},
 };
-use std::path::Path;
 
 impl Scheduler {
     pub(super) async fn settle_auto_merge(&self, id: &str) -> Result<(), StoreError> {
@@ -87,23 +82,17 @@ impl Scheduler {
         ) {
             return Ok(Some(reason));
         }
-        let risk_files: Vec<_> = diff
-            .changes
-            .iter()
-            .map(|change| ChangedFile {
-                status: if change.old_path.is_some() { "R" } else { "M" }.to_owned(),
-                path: change.path.clone(),
-                old_path: change.old_path.clone(),
-            })
-            .collect();
-        let api_signal = git::mergetx_risk::classify(
-            &repo.root,
-            &std::env::temp_dir(),
-            Path::new("mergetx"),
-            &task.base_oid,
-            candidate,
-            &risk_files,
-        );
+        // numstat cannot distinguish additions from deletions. Reuse the
+        // frozen-object classifier, including the configured executable.
+        let root = repo.root.clone();
+        let base = task.base_oid.clone();
+        let head = candidate.to_owned();
+        let bin = self.config.runtime.mergetx_bin.clone();
+        let api_signal = tokio::task::spawn_blocking(move || {
+            super::frozen_api_risk(Some(&root), &base, &head, bin.as_deref())
+        })
+        .await
+        .unwrap_or(ApiRiskSignal::Unavailable);
         {
             let mut store = self.store.lock().expect("store lock");
             store.set_api_signal(&task.id, api_signal.as_str())?;
@@ -132,6 +121,13 @@ impl Scheduler {
         }
         let mut store = self.store.lock().expect("store lock");
         let checks = store.list_check_runs(&task.id)?;
+        if store
+            .get_runtime_kv(&format!("validation_floor:{}", task.id))?
+            .is_none()
+            || crate::acceptance::evidence::grade(&checks) != Some("A")
+        {
+            return Ok(Some("functional_evidence_required"));
+        }
         if store.get_task_acceptance(&task.id)?.0 != Acceptance::Pass
             || !repo
                 .checks

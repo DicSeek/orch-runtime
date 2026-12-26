@@ -23,7 +23,10 @@ fn collect(path: &Path, source: &mut Vec<u8>) {
     } else {
         source.extend(path.to_string_lossy().replace('\\', "/").as_bytes());
         source.push(0);
-        source.extend(fs::read(path).unwrap());
+        // A Git checkout may expand LF to CRLF. Hash the same source text on
+        // both platforms while retaining the exact release file hash separately.
+        let text = fs::read_to_string(path).unwrap();
+        source.extend(text.replace("\r\n", "\n").as_bytes());
         source.push(0);
     }
 }

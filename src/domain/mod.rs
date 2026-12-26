@@ -487,6 +487,8 @@ pub struct Receipt {
     pub event_seq: u64,
     pub acceptance: Acceptance,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_grade: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_token: Option<String>,
     #[serde(flatten)]
     pub merge: MergeReceipt,
@@ -594,6 +596,7 @@ impl Receipt {
             recommended_action: None,
             event_seq: self.event_seq,
             acceptance: self.acceptance,
+            acceptance_grade: self.acceptance_grade.clone(),
             decision_token: self.decision_token.clone(),
             merge: self.merge.clone(),
             worker: None,

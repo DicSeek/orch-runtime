@@ -649,6 +649,9 @@ async fn remove_owned_worktree(
             {
                 return Err(invalid_path());
             }
+            // Check access after ownership is established, before Git may
+            // partially remove a tree with an inaccessible or linked child.
+            check_detached_tree(worktree_path)?;
             if evidence.is_none() {
                 // Git can drop its registration even when a Windows handle
                 // keeps part of the directory on disk.
@@ -1198,12 +1201,14 @@ impl GitFinalizeHandler {
                 )
                 .await
                 .is_ok();
-                repo_cfg.checks.keys().all(|id| {
-                    acceptance
-                        .checks_summary
-                        .get(id)
-                        .is_some_and(|status| status == "pass")
-                }) && validated_head.as_deref() == Some(planned_new_oid.as_str())
+                crate::acceptance::evidence::grade(&acceptance.checks_summary) == Some("A")
+                    && repo_cfg.checks.keys().all(|id| {
+                        acceptance
+                            .checks_summary
+                            .get(id)
+                            .is_some_and(|status| status == "pass")
+                    })
+                    && validated_head.as_deref() == Some(planned_new_oid.as_str())
                     && planned_tree.is_some()
                     && planned_tree == candidate_tree
                     && clean
@@ -2175,6 +2180,40 @@ async fn reconcile_terminal_cleanups(store: &mut Store, config: &Config) -> Resu
         }
     }
     Ok(())
+}
+
+pub(crate) async fn retry_task_cleanup(
+    store: &mut Store,
+    config: &Config,
+    id: &str,
+) -> Result<CleanupState, GitError> {
+    let task = store.get_task_record(id)?;
+    if !task.execution_state.is_terminal() || task.cleanup_state != CleanupState::CleanupPending {
+        return Err(StoreError::InvalidQuery(
+            "expected a terminal task with pending cleanup".into(),
+        )
+        .into());
+    }
+    let pending = CleanupState::CleanupPending;
+    let Some(expected) = store.pending_cleanup_identity(id)? else {
+        return Ok(pending);
+    };
+    let Some(wt) = store.get_task_worktree(id)? else {
+        return Ok(pending);
+    };
+    let (branch, path) = task_worktree_location(&config.runtime.worktree_root, id)?;
+    if branch != wt.branch_name
+        || normalize_cmp_path(&path) != normalize_cmp_path(Path::new(&wt.root_path))
+    {
+        return Ok(pending);
+    }
+    let repo = store.resolve_repo_config(&task.repo_id)?;
+    if identify_repo(&repo.root).await?.identity != expected {
+        return Ok(pending);
+    }
+    let state = reconcile_task_cleanup(store, config, &task, &repo.root).await?;
+    store.record_task_cleanup(id, state)?;
+    Ok(state)
 }
 
 async fn reconcile_task_cleanup(

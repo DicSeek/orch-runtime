@@ -1,4 +1,5 @@
 mod auto_merge;
+mod budget;
 pub mod path_mutex;
 #[cfg(test)]
 mod review_tests;
@@ -187,6 +188,7 @@ impl AttemptOutcome {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn timed_out() -> Self {
         Self::TimedOut {
             kind: None,
@@ -1050,6 +1052,19 @@ impl Scheduler {
         lease_guard: &mut LeaseGuard,
     ) -> Result<(), StoreError> {
         let worker = select_primary_worker(&task);
+        // If every permitted write lies in a sensitive area, avoid spending the
+        // author's budget before confirming the independent path is reachable.
+        if task.brief.access == Access::Write
+            && !task.brief.allowed_globs.is_empty()
+            && task.brief.allowed_globs.iter().all(|g| {
+                crate::acceptance::matched_high_risk_path(std::slice::from_ref(g)).is_some()
+            })
+            && !self
+                .reviewer_preflight(&task, revision, Worker::Hydrogen, &task_cancel)
+                .await?
+        {
+            return Ok(());
+        }
 
         let upstream_artifact_paths = if let Some(gid) = &task.graph_id {
             let resolved = {
@@ -1594,17 +1609,24 @@ impl Scheduler {
                     };
 
                     let final_diff = acceptance.diff_stats.clone().or(diff_stats);
+                    let grade = crate::acceptance::evidence::grade(&acceptance.checks_summary);
+                    let validation = if !acceptance.passed {
+                        Acceptance::Fail
+                    } else if self.manage_git_worktrees
+                        && task.brief.access == Access::Write
+                        && matches!(grade, Some("B" | "C"))
+                    {
+                        Acceptance::Inconclusive
+                    } else {
+                        Acceptance::Pass
+                    };
                     {
                         let mut store = self.store.lock().expect("store lock");
                         store.complete_validation(
                             &task,
                             &cand_oid,
                             &acceptance.checks_summary,
-                            if acceptance.passed {
-                                Acceptance::Pass
-                            } else {
-                                Acceptance::Fail
-                            },
+                            validation,
                             final_diff.as_ref(),
                             &NewLedgerEntry::validation(
                                 &task.id,
@@ -1719,7 +1741,7 @@ impl Scheduler {
                                         );
                                         store.record_task_acceptance(
                                             &task.id,
-                                            Acceptance::Pass,
+                                            validation,
                                             Some(&frozen.diff_stats),
                                         )?;
                                     }
@@ -1838,7 +1860,11 @@ impl Scheduler {
                                 &task.id,
                                 revision,
                                 ExecutionState::Ready,
-                                "checks_passed",
+                                if validation == Acceptance::Inconclusive {
+                                    "manual_functional_review_required"
+                                } else {
+                                    "checks_passed"
+                                },
                                 Some(&final_cand_oid),
                                 None,
                             )?;
@@ -2078,14 +2104,62 @@ impl Scheduler {
                 store.record_ledger_entry(&queued_entry)?;
             }
         }
+        // Admission and accounting use the same store mutex across worker lanes.
+        // An in-flight request already consumes its reservation when peers arrive.
+        let reservation = {
+            let mut store = self.store.lock().expect("store lock");
+            match budget::reserve(&mut store, &self.config, &req, id, review, now)? {
+                Ok(reservation) => reservation,
+                Err(cause) => {
+                    store.release_probe_lease(&key, id, now)?;
+                    let mut entry = attempt_ledger(
+                        &req.task,
+                        (req.worker, "budget_check"),
+                        now,
+                        0,
+                        "blocked",
+                        None,
+                        None,
+                    );
+                    entry.channel = "scheduler".into();
+                    store.finish_attempt_with_ledger(id, "failed", cause, None, &entry)?;
+                    let _ = try_transition(
+                        &mut store,
+                        &req.task.id,
+                        revision,
+                        ExecutionState::NeedsBrain,
+                        cause,
+                        None,
+                        None,
+                    )?;
+                    return Ok(None);
+                }
+            }
+        };
         let result = self.run_admitted_worker(req, review).await;
+        let settlement = reservation.map(|r| r.settle(&result.0));
         // Publish the outcome before releasing the Hydrogen slot. The next
         // waiter must see a circuit opened by this attempt on its recheck.
         {
             let mut store = self.store.lock().expect("store lock");
             let now = self.now_utc();
+            if let Some(settled) = settlement {
+                settled.save(&mut store)?;
+            }
             match &result.0 {
                 AttemptOutcome::Canceled { .. } => store.release_probe_lease(&key, id, now)?,
+                AttemptOutcome::Completed { summary, .. }
+                    if review && parse_review_verdict(summary).is_none() =>
+                {
+                    store.record_breaker_attempt_failure(
+                        &key,
+                        id,
+                        FailureClass::ParseError,
+                        None,
+                        &self.config.breaker,
+                        now,
+                    )?;
+                }
                 AttemptOutcome::Completed { .. } => {
                     store.record_breaker_attempt_success(&key, id, now)?
                 }
@@ -2189,6 +2263,69 @@ impl Scheduler {
         (outcome, started.elapsed().as_millis() as u64)
     }
 
+    async fn reviewer_preflight(
+        &self,
+        task: &TaskRecord,
+        revision: u64,
+        worker: Worker,
+        cancel: &CancellationToken,
+    ) -> Result<bool, StoreError> {
+        let started = Instant::now();
+        let limit = self
+            .remaining_until_opt(task.deadline_at)
+            .min(Duration::from_millis(2500));
+        let health = tokio::select! {
+            biased;
+            _ = cancel.cancelled()=>None,
+            result = tokio::time::timeout(limit,self.health_checker.check(worker))=>result.ok(),
+        };
+        let failure = health.as_ref().and_then(|h| h.last_failure_class);
+        let (state, reason) = if cancel.is_cancelled() {
+            (ExecutionState::Canceled, "user_canceled")
+        } else if self.remaining_until_opt(task.deadline_at).is_zero() {
+            (ExecutionState::TimedOut, "task_deadline_exceeded")
+        } else if health.is_some_and(|h| h.available) {
+            let mut entry = attempt_ledger(
+                task,
+                (worker, "review_preflight"),
+                self.now_utc(),
+                started.elapsed().as_millis() as u64,
+                "success",
+                None,
+                None,
+            );
+            entry.channel = "scheduler".into();
+            self.store
+                .lock()
+                .expect("store lock")
+                .record_ledger_entry(&entry)?;
+            return Ok(true);
+        } else {
+            (ExecutionState::NeedsBrain, "reviewer_preflight_failed")
+        };
+        let mut entry = attempt_ledger(
+            task,
+            (worker, "review_preflight"),
+            self.now_utc(),
+            started.elapsed().as_millis() as u64,
+            "blocked",
+            failure,
+            None,
+        );
+        entry.channel = "scheduler".into();
+        let mut store = self.store.lock().expect("store lock");
+        let _ = try_transition(
+            &mut store,
+            &task.id,
+            revision,
+            state,
+            reason,
+            None,
+            Some(&entry),
+        )?;
+        Ok(false)
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn execute_second_review_gate(
         &self,
@@ -2205,6 +2342,13 @@ impl Scheduler {
             Worker::Sol => Worker::Hydrogen,
             Worker::Hydrogen => Worker::Sol,
         };
+        if independent_review_required(trigger)
+            && !self
+                .reviewer_preflight(task, revision, reviewer_worker, &task_cancel)
+                .await?
+        {
+            return Ok(());
+        }
 
         if let Some(gid) = &task.graph_id {
             let mut store = self.store.lock().expect("store lock");
@@ -2671,18 +2815,24 @@ impl Scheduler {
             } => {
                 let now_done = self.now_utc();
                 let mut store = self.store.lock().expect("store lock");
+                let parsed = parse_review_verdict(&summary);
+                let malformed = parsed.is_none();
                 store.finish_attempt_with_ledger(
                     &attempt_id,
-                    "completed",
-                    "review_completed",
+                    if malformed { "failed" } else { "completed" },
+                    if malformed {
+                        "parse_error"
+                    } else {
+                        "review_completed"
+                    },
                     Some(&new_sid),
                     &attempt_ledger(
                         task,
                         (reviewer_worker, "review"),
                         now_done,
                         duration_ms,
-                        "success",
-                        None,
+                        if malformed { "failed" } else { "success" },
+                        malformed.then_some(FailureClass::ParseError),
                         usage,
                     ),
                 )?;
@@ -2705,7 +2855,6 @@ impl Scheduler {
                     None
                 };
 
-                let parsed = parse_review_verdict(&summary);
                 Ok(ReviewAttemptResult::Completed {
                     now_done,
                     parsed,
@@ -2915,6 +3064,13 @@ fn evaluate_parsed_review(
             "second_review_inconclusive",
         );
     };
+    if rv.verdict == "inconclusive" && rv.candidate_oid.is_none() {
+        return (
+            "inconclusive",
+            ExecutionState::NeedsBrain,
+            "second_review_inconclusive",
+        );
+    }
     if rv.candidate_oid.as_deref() != Some(expected_oid) {
         return (
             "oid_mismatch",

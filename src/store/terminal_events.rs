@@ -204,6 +204,14 @@ fn terminal_event(conn: &Connection, task_id: &str) -> Result<Value, StoreError>
             }
         }
         let duration = u64::try_from(duration).unwrap_or_default();
+        if matches!(stage, "review_preflight" | "budget_check") {
+            let name = if stage == "review_preflight" {
+                "review_preflight"
+            } else {
+                "budget_check"
+            };
+            timings.entry(name).or_default();
+        }
         if let Some(ms) = timings.get_mut(stage) {
             *ms = ms.saturating_add(duration);
         }
@@ -270,6 +278,26 @@ fn terminal_event(conn: &Connection, task_id: &str) -> Result<Value, StoreError>
         "checks": checks,
     });
     event["timing_ms"]["queue"] = json!(queue);
+    let mut budgets=conn.prepare("SELECT value FROM runtime_state WHERE key IN (SELECT 'spending:' || id FROM attempts WHERE task_id=?1) ORDER BY key")?;
+    let mut charges = Vec::new();
+    for item in budgets.query_map([task_id], |r| r.get::<_, String>(0))? {
+        let row: Value = serde_json::from_str(&item?)?;
+        charges.push(json!({"unit":row["unit"],"state":row["state"],"retry":row["retry"],"review":row["review"],"micros":row["micros"]}));
+    }
+    if !charges.is_empty() {
+        event["budget_charges"] = json!(charges);
+    }
+    if brief.access == crate::domain::Access::Write
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_state WHERE key='validation_floor:'||?1)",
+            [task_id],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        if let Some(grade) = crate::acceptance::evidence::grade(&checks) {
+            event["acceptance_grade"] = json!(grade);
+        }
+    }
     if let Some(summary) = reason_summary {
         event["reason_summary"] = json!(sanitize_reason_summary(&summary));
     }

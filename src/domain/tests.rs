@@ -250,6 +250,7 @@ fn receipt_bounded_json_truncates_and_stays_under_3000_bytes() {
         recommended_action: None,
         event_seq: 42,
         acceptance: Acceptance::Fail,
+        acceptance_grade: Some("D".into()),
         decision_token: Some("dec_01".to_owned()),
         merge: MergeReceipt {
             auto_merged: Some(true),
@@ -317,6 +318,7 @@ fn receipt_bounded_json_keeps_or_drops_api_signal_by_budget() {
         recommended_action: None,
         event_seq: 1,
         acceptance: Acceptance::Pass,
+        acceptance_grade: Some("A".into()),
         decision_token: Some("dec_api".to_owned()),
         merge: MergeReceipt::default(),
         worker: Some(Worker::Sol),

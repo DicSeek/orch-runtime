@@ -790,6 +790,7 @@ impl Store {
             recommended_action: None,
             event_seq,
             acceptance: Acceptance::NotRun,
+            acceptance_grade: None,
             decision_token: None,
             merge: Default::default(),
             worker: None,
@@ -1174,6 +1175,13 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        // No previous worker still owns a reservation after startup recovery.
+        // Its final charge may exceed the estimate, so fail closed for the day.
+        tx.execute(
+            "UPDATE runtime_state SET value = json_set(value, '$.state', 'unknown'), updated_at=?1
+             WHERE key GLOB 'spending:*' AND json_extract(value,'$.state')='reserved'",
+            [&now_str],
+        )?;
         recover_interrupted_validations(&tx, now_utc)?;
 
         let mut active_tasks = Vec::new();
@@ -2458,6 +2466,14 @@ impl Store {
         if cleared == 0 {
             return Ok(());
         }
+        // A repair may change the set of checks. Keep the audit rows, but never
+        // mix an earlier run's proof with the current validation.
+        tx.execute(
+            "INSERT INTO runtime_state(key,value,updated_at)
+             SELECT ?1, CAST(COALESCE(MAX(rowid),0) AS TEXT), ?2 FROM check_runs WHERE task_id=?3
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+            params![format!("validation_floor:{}", task.id), now_str, task.id],
+        )?;
         for (check_id, verdict) in checks {
             let id = format!("chk_{}", Uuid::new_v4().simple());
             tx.execute(
@@ -3514,6 +3530,15 @@ impl Store {
             )
             .optional()?;
         Ok(val)
+    }
+
+    pub(crate) fn budget_rows(&self, day: &str, task: &str) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT value FROM runtime_state WHERE key GLOB 'spending:*'
+             AND (json_extract(value, '$.day')=?1 OR json_extract(value, '$.task')=?2)",
+        )?;
+        let rows = stmt.query_map(params![day, task], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn list_runtime_kv_prefix(
@@ -5106,7 +5131,11 @@ impl Store {
                 let delta = TimeDelta::seconds(i64::try_from(secs).unwrap_or(60));
                 ("open", Some(now_utc + delta))
             }
-            FailureClass::Timeout | FailureClass::Disconnected => {
+            FailureClass::ConfigOrModelError if key.channel == "hydrogen" => {
+                let delta = TimeDelta::seconds(cfg.transient_cooldown_s.clamp(1, 86400) as i64);
+                ("open", Some(now_utc + delta))
+            }
+            FailureClass::Timeout | FailureClass::Disconnected | FailureClass::ParseError => {
                 if prev_state == "half_open" || next_failures >= cfg.transient_failures_to_open {
                     let delta = TimeDelta::seconds(
                         i64::try_from(cfg.transient_cooldown_s.max(1)).unwrap_or(120),
@@ -5522,7 +5551,10 @@ fn ledger_stage<'a>(stage: &'a str, failure: Option<&str>) -> &'a str {
 }
 
 fn is_wait_stage(stage: &str) -> bool {
-    matches!(stage, "recovery_gap" | "execute_queue" | "review_queue")
+    matches!(
+        stage,
+        "recovery_gap" | "execute_queue" | "review_queue" | "review_preflight" | "budget_check"
+    )
 }
 
 fn recover_interrupted_validations(
@@ -5617,7 +5649,9 @@ fn read_check_runs(
     task_id: &str,
 ) -> Result<BTreeMap<String, String>, StoreError> {
     let mut stmt = conn.prepare(
-        "SELECT check_id, verdict FROM check_runs WHERE task_id = ?1 ORDER BY created_at ASC, rowid ASC",
+        "SELECT check_id, verdict FROM check_runs WHERE task_id = ?1 AND rowid > COALESCE(
+            (SELECT CAST(value AS INTEGER) FROM runtime_state WHERE key='validation_floor:'||?1),0)
+            ORDER BY rowid ASC",
     )?;
     let rows = stmt.query_map(params![task_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(rows.collect::<Result<_, _>>()?)

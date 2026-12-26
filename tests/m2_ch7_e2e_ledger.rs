@@ -87,7 +87,7 @@ fn spawn_health_server() -> (u16, std::thread::JoinHandle<()>) {
         while let Ok((mut stream, _)) = listener.accept() {
             let mut buf = [0u8; 256];
             let _ = stream.read(&mut buf);
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"status\":\"ok\",\"delegate\":true}");
         }
     });
     (port, handle)
@@ -136,6 +136,7 @@ if ($template -eq 'recon') {{
 }}
 
 if ($template -eq 'review') {{
+    if ($rawArgs -notmatch '--task-reasoning[" ]+deep' -or $rawArgs -match '--web-model') {{ exit 13 }}
     $brief = [System.IO.File]::ReadAllText($taskFile)
     if ($brief -notmatch '(?m)^- diff: (.+)$') {{
         Write-Error "missing diff upstream artifact in review brief: $brief"

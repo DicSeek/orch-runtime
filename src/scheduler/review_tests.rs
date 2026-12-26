@@ -193,6 +193,55 @@ async fn short_deadline_reserves_fallback_even_when_primary_times_out() {
 }
 
 #[tokio::test]
+async fn independent_review_preflight_stops_unavailable_channel_before_review() {
+    let mut f = Fixture::new(&["src/auth/login.rs"], vec![pass()]);
+    let checker = Arc::new(MockHealthChecker::default());
+    checker.set_status(ChannelHealthStatus {
+        worker: Worker::Hydrogen,
+        available: false,
+        breaker_state: "closed".into(),
+        open_until: None,
+        consecutive_failures: 0,
+        last_failure_class: Some(FailureClass::Disconnected),
+        detail: None,
+    });
+    Arc::get_mut(&mut f.scheduler).unwrap().health_checker = checker;
+    f.scheduler.run_once().await.unwrap();
+    assert_eq!(f.worker.recorded_requests().len(), 1);
+    let event = f.event();
+    assert_eq!(event["reason_summary"], "reviewer_preflight_failed");
+    assert!(event["timing_ms"]["review_preflight"].is_u64());
+    assert_eq!(event["blocked_attempts"], 1);
+    assert_eq!(event["attempt_metrics"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn budget_rejection_never_dispatches_or_bills_a_worker() {
+    use crate::config::{BudgetConfig, BudgetUnit};
+    let mut f = Fixture::new(&["src/demo.rs"], vec![pass()]);
+    Arc::get_mut(&mut f.scheduler)
+        .unwrap()
+        .config
+        .runtime
+        .budget = Some(BudgetConfig {
+        unit: BudgetUnit::Usd,
+        daily_limit: 5.,
+        task_limit: 0.5,
+        retry_limit: 0.,
+        reserve_per_call: 1.,
+        usage_log: None,
+    });
+    f.scheduler.run_once().await.unwrap();
+    assert!(f.worker.recorded_requests().is_empty());
+    let event = f.event();
+    assert_eq!(event["outcome"], "needs_brain");
+    assert_eq!(event["reason_summary"], "task_budget_exceeded");
+    assert_eq!(event["blocked_attempts"], 1);
+    assert!(event["attempt_metrics"].as_array().unwrap().is_empty());
+    assert!(event.get("budget_charges").is_none());
+}
+
+#[tokio::test]
 async fn sensitive_change_requires_independent_evidence_before_ready() {
     let paths = ["src/a.rs", "src/b.rs", "src/auth/roles.rs"];
     let f = Fixture::new(&paths, vec![AttemptOutcome::timed_out(), pass()]);
@@ -266,11 +315,12 @@ async fn payment_breaker_opened_during_wait_prevents_another_hydrogen_call() {
 
 #[tokio::test]
 async fn slow_primary_reviewer_leaves_real_time_for_sol() {
-    struct SlowHydrogen(Arc<MockWorkerExecutor>);
+    struct SlowHydrogen(Arc<MockWorkerExecutor>, Mutex<Option<Duration>>);
     impl WorkerExecutor for SlowHydrogen {
         fn execute<'a>(&'a self, req: AttemptRequest) -> BoxFuture<'a, AttemptOutcome> {
             Box::pin(async move {
                 if req.worker == Worker::Hydrogen {
+                    *self.1.lock().unwrap() = Some(req.timeout);
                     req.cancel.cancelled().await;
                     AttemptOutcome::canceled()
                 } else {
@@ -283,13 +333,26 @@ async fn slow_primary_reviewer_leaves_real_time_for_sol() {
         }
     }
     let mut f = Fixture::new(&["src/demo.rs"], vec![pass()]);
-    Arc::get_mut(&mut f.scheduler).unwrap().worker_executor =
-        Arc::new(SlowHydrogen(f.worker.clone()));
+    let slow = Arc::new(SlowHydrogen(f.worker.clone(), Mutex::new(None)));
+    Arc::get_mut(&mut f.scheduler).unwrap().worker_executor = slow.clone();
     f.scheduler.run_once().await.unwrap();
     let e = f.event();
     assert_eq!(e["outcome"], "ready", "{e}");
     assert_eq!(e["review_channel"], "sol_fallback");
     assert_eq!(e["attempt_metrics"][1]["failure_class"], "timeout");
     assert_eq!(e["attempt_metrics"][2]["worker"], "sol");
-    assert!(e["timing_ms"]["review"].as_u64().unwrap() >= 1500);
+    // The persisted deadline has second precision. Measure the actual primary
+    // allocation, not a fixed fraction of an unrounded three-second deadline.
+    let allocated = slow.1.lock().unwrap().unwrap();
+    let elapsed = Duration::from_millis(e["attempt_metrics"][1]["duration_ms"].as_u64().unwrap());
+    assert!(allocated >= Duration::from_secs(1) && allocated <= Duration::from_secs(2));
+    assert!(elapsed + Duration::from_millis(20) >= allocated, "{e}");
+    let fallback = f.worker.recorded_requests().pop().unwrap();
+    assert_eq!(fallback.task.brief.kind, "review");
+    assert!(fallback.timeout >= Duration::from_millis(250));
+    assert_eq!(
+        e["timing_ms"]["review"].as_u64().unwrap(),
+        e["attempt_metrics"][1]["duration_ms"].as_u64().unwrap()
+            + e["attempt_metrics"][2]["duration_ms"].as_u64().unwrap()
+    );
 }

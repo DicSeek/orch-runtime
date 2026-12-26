@@ -4,6 +4,10 @@ pub(crate) const REASON_SUMMARY_MAX_BYTES: usize = 200;
 
 pub(crate) fn recommended_action(cause: &str) -> Option<&'static str> {
     match cause {
+        "task_budget_exceeded" | "daily_budget_exceeded" | "retry_budget_exceeded" => {
+            Some("check_spending_limits_before_retry")
+        }
+        "budget_usage_unknown" => Some("reconcile_unpriced_attempts_before_retry"),
         "payment_required_402" | "payment_circuit_open" => {
             Some("check_provider_balance_before_retry")
         }
@@ -12,7 +16,14 @@ pub(crate) fn recommended_action(cause: &str) -> Option<&'static str> {
         "independent_review_required" | "review_evidence_missing" => {
             Some("obtain_independent_review_for_candidate")
         }
-        "second_review_unavailable" => Some("check_reviewer_availability"),
+        "second_review_unavailable" | "reviewer_preflight_failed" => {
+            Some("check_reviewer_availability")
+        }
+        "second_review_inconclusive" | "second_review_oid_mismatch" | "parse_error" => {
+            Some("review_frozen_candidate_with_structured_verdict")
+        }
+        "config_or_model_error" => Some("verify_worker_configuration_and_model"),
+        "disconnected" => Some("verify_gateway_before_retry"),
         _ => None,
     }
 }
@@ -24,6 +35,10 @@ pub(crate) fn classify_failure(
     // Only exact allowlisted causes are safe to preserve as summaries.
     let code = match state {
         ExecutionState::NeedsBrain => match cause {
+            "task_budget_exceeded"
+            | "daily_budget_exceeded"
+            | "retry_budget_exceeded"
+            | "budget_usage_unknown" => "budget_blocked",
             "scope_violation" | "change_scope_violation" | "diff_scope" => "scope_violation",
             "ambiguity" => "ambiguity",
             "review_blocker"
@@ -33,6 +48,7 @@ pub(crate) fn classify_failure(
             | "second_review_inconclusive"
             | "second_review_oid_mismatch"
             | "independent_review_required"
+            | "reviewer_preflight_failed"
             | "review_evidence_missing"
             | "second_review_unavailable" => "review_blocker",
             "check_fail_after_repair" | "quality_repair_limit_exceeded" => {

@@ -18,6 +18,45 @@ pub struct GemLatchReceipt {
     pub error: Option<String>,
     #[serde(default)]
     pub usage: Option<WorkerUsage>,
+    #[serde(default)]
+    pub metrics: Option<serde_json::Value>,
+    #[serde(default)]
+    pub retry_after_sec: Option<u64>,
+    #[serde(default)]
+    pub partial_output: bool,
+}
+
+impl GemLatchReceipt {
+    // Meter data belongs to the transport receipt. Never infer it from an
+    // assistant message, a byte count or a model's self-reported estimate.
+    fn metered_usage(&self) -> Option<WorkerUsage> {
+        let nested = self
+            .metrics
+            .as_ref()
+            .and_then(|m| m.get("usage").or(Some(m)))
+            .and_then(|v| serde_json::from_value::<WorkerUsage>(v.clone()).ok());
+        self.usage
+            .clone()
+            .filter(WorkerUsage::is_known)
+            .or(nested)
+            .filter(|u| {
+                u.is_known()
+                    && u.cost_usd.is_none_or(|v| v.is_finite() && v >= 0.0)
+                    && !matches!((u.input_tokens,u.cached_input_tokens),(Some(t),Some(c)) if c>t)
+                    && u.tokens().iter().flatten().all(|v| *v <= i64::MAX as u64)
+            })
+    }
+}
+
+pub(super) fn metering(stdout: &[u8]) -> (Option<WorkerUsage>, Option<u64>) {
+    try_parse_receipt(stdout)
+        .map(|r| {
+            (
+                r.metered_usage(),
+                r.retry_after_sec.map(|v| v.clamp(1, 86400)),
+            )
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +92,7 @@ pub fn map_gemlatch_exit_code(code: i32) -> GemLatchExitMapping {
         7 => GemLatchExitMapping::Fault(FailureClass::ParseError),
         10 | 12 => GemLatchExitMapping::Fault(FailureClass::Disconnected),
         11 | 13 => GemLatchExitMapping::Fault(FailureClass::ConfigOrModelError),
+        15 => GemLatchExitMapping::Fault(FailureClass::RateLimited429),
         _ => GemLatchExitMapping::Fault(FailureClass::ExecutionError),
     }
 }
@@ -100,6 +140,13 @@ pub fn parse_gemlatch_output(
         };
     };
 
+    if receipt.partial_output || receipt.status.as_deref().is_some_and(|s| s != "completed") {
+        return GemLatchParsedOutcome::Fault {
+            failure_class: FailureClass::ParseError,
+            detail: "incomplete GemLatch terminal receipt".into(),
+        };
+    }
+    let usage = receipt.metered_usage();
     let session_id = receipt
         .session_id
         .or(receipt.conversation_id)
@@ -117,8 +164,6 @@ pub fn parse_gemlatch_output(
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "gemlatch completed".to_owned());
-
-    let usage = receipt.usage.filter(WorkerUsage::is_known);
 
     GemLatchParsedOutcome::Completed {
         session_id,
@@ -144,4 +189,38 @@ fn try_parse_receipt(stdout: &[u8]) -> Option<GemLatchReceipt> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn authoritative_metering_on_success_and_limited_calls() {
+        let raw=br#"{"metrics":{"usage":{"input_tokens":42,"cached_input_tokens":9,"cost_usd":0.02}},"retry_after_sec":37}"#;
+        let (usage, delay) = metering(raw);
+        let usage = usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(42));
+        assert_eq!(usage.cost_usd, Some(0.02));
+        assert_eq!(delay, Some(37));
+        assert_eq!(
+            map_gemlatch_exit_code(15),
+            GemLatchExitMapping::Fault(FailureClass::RateLimited429)
+        );
+        for invalid in [
+            r#"{"metrics":{"context_input_bytes":300},"summary":"cost_usd=0"}"#,
+            r#"{"usage":{"input_tokens":3,"cached_input_tokens":5}}"#,
+            r#"{"usage":{"cost_usd":-5}}"#,
+        ] {
+            assert!(metering(invalid.as_bytes()).0.is_none());
+        }
+        assert!(matches!(
+            parse_gemlatch_output(
+                br#"{"partial_output":true,"status":"completed","summary":"pass"}"#,
+                b"",
+                Some(0),
+                None
+            ),
+            GemLatchParsedOutcome::Fault { .. }
+        ));
+    }
 }

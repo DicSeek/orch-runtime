@@ -298,9 +298,22 @@ async fn collect_task(
     let reason_summary = store
         .get_task_reason_summary(&task.id)?
         .map(|summary| sanitize_reason_summary(&summary));
+    let checks = store.list_check_runs(&task.id)?;
+    let grade = (task.brief.access == Access::Write
+        && store
+            .get_runtime_kv(&format!("validation_floor:{}", task.id))?
+            .is_some())
+    .then(|| crate::acceptance::evidence::grade(&checks))
+    .flatten();
     let recommended_action = crate::domain::failure_taxonomy::recommended_action(
         reason_summary.as_deref().unwrap_or(&task.reason_code),
     )
+    .or_else(|| {
+        (task.execution_state == ExecutionState::Ready
+            && task.finalize_state == FinalizeState::Pending
+            && matches!(grade, Some("B" | "C")))
+        .then_some("verify_functional_behavior_before_manual_merge")
+    })
     .map(str::to_owned);
     let mut receipt = Receipt {
         schema_version: SCHEMA_VERSION,
@@ -312,12 +325,13 @@ async fn collect_task(
         recommended_action,
         event_seq: task.last_event_seq,
         acceptance,
+        acceptance_grade: grade.map(str::to_owned),
         decision_token: Some(token),
         merge,
         worker,
         effort_source: store.latest_attempt_effort_source(&task.id)?,
         quality_repairs: Some(task.quality_repairs),
-        checks: store.list_check_runs(&task.id).unwrap_or_default(),
+        checks,
         diff,
         second_review,
         api_signal,

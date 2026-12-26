@@ -257,7 +257,10 @@ fn parse_usage(usage: &Value) -> WorkerUsage {
             .or_else(|| usage.get("reasoning_output_tokens"))
             .or_else(|| usage.pointer("/output_tokens_details/reasoning_tokens"))
             .and_then(Value::as_u64),
-        cost_usd: usage.get("cost_usd").and_then(Value::as_f64),
+        cost_usd: usage
+            .get("cost_usd")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v >= 0.0),
     }
 }
 

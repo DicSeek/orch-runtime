@@ -22,6 +22,7 @@ use crate::{
 };
 
 mod adhoc;
+pub(crate) mod evidence;
 const BUILTIN_FORBIDDEN_PATHS: [&str; 2] = [".git", ".git/**"];
 
 pub struct RealAcceptanceRunner {
@@ -263,8 +264,14 @@ impl AcceptanceRunner for RealAcceptanceRunner {
 
                 let cwd = spec.cwd.clone();
                 let output = run_command_in_job(spec, remaining, cancel.clone()).await;
+                let mut observed = evidence::Evidence::Other;
                 if let Ok(out) = &output {
                     let mut evidence = out.evidence();
+                    observed = evidence::observe(&check_id, &out.stdout, &out.stderr, !adhoc);
+                    evidence["tests_passed"] = match observed {
+                        evidence::Evidence::Passed(n) => serde_json::json!(n),
+                        _ => serde_json::Value::Null,
+                    };
                     evidence["check_id"] = serde_json::json!(check_id);
                     evidence["cwd"] = serde_json::json!(cwd);
                     evidence["stdout_excerpt"] =
@@ -325,9 +332,28 @@ impl AcceptanceRunner for RealAcceptanceRunner {
                         checks_summary.insert(check_id.clone(), "output_incomplete".to_owned());
                         return AcceptanceOutcome { passed: false, checks_summary, failure_feedback: Some(format!("check {check_id}: output incomplete (stdout_truncated={}, stderr_truncated={})", out.stdout_truncated, out.stderr_truncated)), diff_stats: None };
                     }
-                    Ok(out) if out.success() => {
-                        checks_summary.insert(check_id.clone(), "pass".to_owned());
-                    }
+                    Ok(out) if out.success() => match observed {
+                        evidence::Evidence::Failed => {
+                            checks_summary.insert(check_id.clone(), "fail".into());
+                            return AcceptanceOutcome {
+                                passed: false,
+                                checks_summary,
+                                diff_stats: None,
+                                failure_feedback: Some(format!(
+                                    "check {check_id} reported failing or invalid test counts"
+                                )),
+                            };
+                        }
+                        evidence::Evidence::NotRun => {
+                            checks_summary.insert(check_id, "not_run".into());
+                        }
+                        evidence::Evidence::Passed(_) | evidence::Evidence::Other => {
+                            if matches!(observed, evidence::Evidence::Passed(_)) {
+                                checks_summary.insert(evidence::FUNCTIONAL.into(), "pass".into());
+                            }
+                            checks_summary.insert(check_id, "pass".into());
+                        }
+                    },
                     Ok(out) if out.timed_out => {
                         checks_summary.insert(check_id.clone(), "timeout".to_owned());
                         return AcceptanceOutcome {
@@ -623,6 +649,71 @@ pub struct ParsedReviewVerdict {
 }
 
 pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
+    let ambiguous = || ParsedReviewVerdict {
+        verdict: "inconclusive".into(),
+        candidate_oid: None,
+        blockers_clear: false,
+    };
+    if summary.len() > 32 * 1024 {
+        return Some(ambiguous());
+    }
+    let trimmed = summary.trim().trim_start_matches('\u{feff}').trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let mentions = |key: &str| {
+        let field = format!("\"{key}\"");
+        let json = lower
+            .match_indices(&field)
+            .filter(|(i, _)| lower[i + field.len()..].trim_start().starts_with(':'))
+            .count();
+        let labels = lower
+            .lines()
+            .filter(|line| {
+                line.trim_start()
+                    .strip_prefix(key)
+                    .is_some_and(|rest| rest.trim_start().starts_with([':', '=']))
+            })
+            .count();
+        json + labels
+    };
+    // Ambiguous and negative evidence must not be overwritten by a fallback review.
+    let blockers = mentions("blockers");
+    if mentions("verdict") > 1 || mentions("candidate_oid") > 1 || blockers > 1 {
+        return Some(ambiguous());
+    }
+    let parsed = parse_single_review(trimmed);
+    // Some reviewers append a separate finding to a JSON or labelled verdict.
+    // A plain-text label never supplies the explicit empty array for auto-merge.
+    let finding = lower.lines().any(|line| {
+        let Some(value) = line
+            .trim_start()
+            .strip_prefix("blocker")
+            .and_then(|s| s.trim_start().strip_prefix([':', '=']))
+        else {
+            return false;
+        };
+        !matches!(
+            value.split_whitespace().next(),
+            Some("none" | "none." | "[]")
+        )
+    });
+    if parsed
+        .as_ref()
+        .is_some_and(|r| r.verdict == "pass" && (finding || (blockers > 0 && !r.blockers_clear)))
+    {
+        return Some(ambiguous());
+    }
+    if parsed.is_none()
+        && (lower.contains("changes_requested")
+            || lower.contains("inconclusive")
+            || blockers > 0
+            || finding)
+    {
+        return Some(ambiguous());
+    }
+    parsed
+}
+
+fn parse_single_review(trimmed: &str) -> Option<ParsedReviewVerdict> {
     #[derive(Deserialize)]
     struct JsonReview {
         verdict: Option<String>,
@@ -639,7 +730,12 @@ pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
     }
 
     fn into_verdict(parsed: JsonReview) -> Option<ParsedReviewVerdict> {
-        let verdict = normalize_verdict(parsed.verdict.as_deref()?)?;
+        let mut verdict = normalize_verdict(parsed.verdict.as_deref()?)?;
+        if let Some(blockers) = parsed.blockers.as_ref() {
+            if !blockers.as_array()?.is_empty() && verdict == "pass" {
+                verdict = "changes_requested".to_owned();
+            }
+        }
         Some(ParsedReviewVerdict {
             verdict,
             candidate_oid: parsed.candidate_oid,
@@ -651,13 +747,30 @@ pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
         })
     }
 
-    let trimmed = summary.trim();
-    if let Ok(parsed) = serde_json::from_str::<JsonReview>(trimmed) {
-        if let Some(verdict) = into_verdict(parsed) {
-            return Some(verdict);
-        }
+    // One local formatting repair is permitted. Never fill in a verdict, OID
+    // or blockers on the reviewer's behalf and never replay a model for syntax.
+    fn parse_object(text: &str) -> Option<ParsedReviewVerdict> {
+        let parsed = serde_json::from_str::<JsonReview>(text).ok().or_else(|| {
+            let tail = text.strip_suffix('}')?.trim_end().strip_suffix(',')?;
+            serde_json::from_str::<JsonReview>(&format!("{tail}}}")).ok()
+        })?;
+        into_verdict(parsed)
     }
-
+    if let Some(verdict) = parse_object(trimmed) {
+        return Some(verdict);
+    }
+    let objects: Vec<_> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{') && l.ends_with('}'))
+        .collect();
+    if objects.len() > 1 {
+        return Some(ParsedReviewVerdict {
+            verdict: "inconclusive".into(),
+            candidate_oid: None,
+            blockers_clear: false,
+        });
+    }
     for line in trimmed.lines() {
         let line = line.trim();
         let line = line
@@ -671,25 +784,12 @@ pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
             .trim_end_matches("```")
             .trim();
         if line.starts_with('{') && line.ends_with('}') {
-            if let Ok(parsed) = serde_json::from_str::<JsonReview>(line) {
-                if let Some(verdict) = into_verdict(parsed) {
-                    return Some(verdict);
-                }
-            }
+            return parse_object(line);
         }
     }
 
-    let mut search_slice = trimmed;
-    while let Some(start) = search_slice.find('{') {
-        let sub = &search_slice[start..];
-        if let Some(end) = sub.rfind('}') {
-            if let Ok(parsed) = serde_json::from_str::<JsonReview>(&sub[..=end]) {
-                if let Some(verdict) = into_verdict(parsed) {
-                    return Some(verdict);
-                }
-            }
-        }
-        search_slice = &search_slice[start + 1..];
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        return parse_object(trimmed.get(start..=end)?);
     }
 
     let mut found_verdict: Option<String> = None;
@@ -701,15 +801,19 @@ pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
             .strip_prefix("verdict:")
             .or_else(|| lower.strip_prefix("verdict="))
         {
-            if let Some(v) = normalize_verdict(rest) {
-                found_verdict = Some(v);
+            if found_verdict.is_some() {
+                return None;
             }
+            found_verdict = Some(normalize_verdict(rest)?);
         } else if let Some(idx) = lower
             .strip_prefix("candidate_oid:")
             .or_else(|| lower.strip_prefix("candidate_oid="))
         {
             let orig_rest = &l[l.len() - idx.len()..];
             let oid = orig_rest.trim();
+            if found_oid.is_some() {
+                return None;
+            }
             if !oid.is_empty() {
                 found_oid = Some(oid.to_owned());
             }
@@ -726,6 +830,47 @@ pub fn parse_review_verdict(summary: &str) -> Option<ParsedReviewVerdict> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_review_repair_preserves_negative_and_ambiguous_results() {
+        let parsed=parse_review_verdict("\u{feff}```json\n{\n\"verdict\":\"pass\",\"candidate_oid\":\"a\",\"blockers\":[],\n}\n```").unwrap();
+        assert!(parsed.blockers_clear);
+        assert_eq!(parsed.candidate_oid.as_deref(), Some("a"));
+        assert_eq!(
+            parse_review_verdict(r#"{"verdict":"pass","candidate_oid":"a","blockers":["fix"]}"#)
+                .unwrap()
+                .verdict,
+            "changes_requested"
+        );
+        assert_eq!(
+            parse_review_verdict("{\"verdict\":\"pass\"}\n{\"verdict\":\"changes_requested\"}")
+                .unwrap()
+                .verdict,
+            "inconclusive"
+        );
+        for text in [
+            "Verdict: changes_requested\nVerdict: pass",
+            "{\"verdict\":\"pass\",\"candidate_oid\":\"a\"}\nVerdict: changes_requested",
+            "{\"verdict\":\"pass\",\"blockers\":\"fix this\"}",
+            "{\"verdict\":\"changes_requested\",",
+        ] {
+            assert_eq!(parse_review_verdict(text).unwrap().verdict, "inconclusive");
+        }
+    }
+
+    #[test]
+    fn pass_cannot_ignore_separately_reported_blockers() {
+        for summary in [
+            "Verdict: pass\ncandidate_oid: abc\nBlockers: [\"fix this\"]",
+            "{\"verdict\":\"pass\",\"candidate_oid\":\"abc\"}\nBlockers: needs work",
+            "{\"verdict\":\"pass\",\"candidate_oid\":\"abc\",\"blockers\":[]}\nBLOCKER: test is failing",
+            r#"{"verdict":"pass","candidate_oid":"abc","blockers":null}"#,
+        ] {
+            let parsed = parse_review_verdict(summary).unwrap();
+            assert_eq!(parsed.verdict, "inconclusive", "{summary}");
+            assert!(!parsed.blockers_clear);
+        }
+    }
 
     #[test]
     fn parse_review_verdict_reads_labeled_json_summary() {
@@ -755,14 +900,14 @@ BLOCKER: None. {later prose}
     }
 
     #[test]
-    fn parse_review_verdict_keeps_first_valid_json_line() {
+    fn parse_review_verdict_rejects_conflicting_inline_json() {
         let summary = concat!(
             "{\"verdict\":\"pass\",\"candidate_oid\":\"first\"}\n",
             "later text {\"verdict\":\"changes_requested\",\"candidate_oid\":\"decoy\"}"
         );
         let parsed = parse_review_verdict(summary).unwrap();
-        assert_eq!(parsed.verdict, "pass");
-        assert_eq!(parsed.candidate_oid.as_deref(), Some("first"));
+        assert_eq!(parsed.verdict, "inconclusive");
+        assert_eq!(parsed.candidate_oid, None);
     }
 
     #[test]

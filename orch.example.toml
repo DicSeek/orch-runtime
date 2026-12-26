@@ -22,6 +22,19 @@ interaction_policy = "no_prompt"
 sol_max_parallel = 5
 path_conflict_policy = "serialize"
 
+# Optional admission control. Leave disabled until the selected meter is reliable.
+# [runtime.budget]
+# unit = "usd"
+# daily_limit = 25.0
+# task_limit = 5.0
+# retry_limit = 1.0
+# reserve_per_call = 0.5
+# For the magpie Sol provider, use unit = "magpie_credits" instead of "usd"
+# and supply the absolute local path below. Set all limits in that same unit.
+# usage_log = 'C:\Users\example\.config\magpie\usage.jsonl'
+# Unknown charges block further use in the same UTC day or task. A call
+# may cost more than its reservation. See docs/runtime-quality.md.
+
 [workers.hydrogen]
 # Optional: path to local gemlatch.exe when using the Hydrogen web worker.
 gemlatch_bin = 'C:\path\to\gemlatch.exe'
@@ -54,7 +67,7 @@ transient_cooldown_s = 120
 [repos.orch-pilot]
 root = 'D:\repos\orch-pilot'
 # 独立写任务可用 brief.auto_merge = "low_risk" 或 --auto-merge-low-risk。
-# 自动合并要求目标为下方集成引用，且简报选中并通过本仓库的全部检查。
+# 自动合并要求目标为下方集成引用，简报选中并通过全部检查，并获得 A 级功能测试证据。
 target_ref = "refs/heads/orch/integration"
 forbidden_paths = [".git/**", "local-config/**"]
 # 设置后仅注入获准使用此缓存的 Rust 构建和验收子进程。

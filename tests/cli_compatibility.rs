@@ -26,6 +26,16 @@ fn version_and_check_config_are_offline_and_read_only() {
     assert!(out.status.success());
     let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(summary["second_review"], "key_only");
+    assert!(summary.get("ledger_match").is_none());
+    let unbound = cli()
+        .args(["check-config", "--config", "config.toml", "--check-ledger"])
+        .output()
+        .unwrap();
+    assert_eq!(unbound.status.code(), Some(10));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&unbound.stdout).unwrap()["ledger_match"],
+        false
+    );
     assert_eq!(
         summary["build"],
         version.trim().strip_prefix("orch ").unwrap()

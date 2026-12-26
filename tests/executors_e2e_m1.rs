@@ -548,7 +548,7 @@ async fn real_health_checker_probes_sol_and_hydrogen_loopback() {
         if let Ok((mut stream, _)) = listener.accept() {
             let mut buf = [0u8; 256];
             let _ = stream.read(&mut buf);
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"status\":\"ok\",\"delegate\":true}");
         }
     });
 
@@ -563,6 +563,7 @@ async fn real_health_checker_probes_sol_and_hydrogen_loopback() {
 schema_version = 1
 [workers.hydrogen]
 gateway_endpoint_env = "{env_name}"
+gemlatch_bin = 'codex.cmd'
 [workers.sol]
 codex_bin = '{}'
 provider = "openai"
@@ -965,7 +966,7 @@ exit 0
         while let Ok((mut stream, _)) = listener.accept() {
             let mut buf = [0u8; 256];
             let _ = stream.read(&mut buf);
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"status\":\"ok\",\"delegate\":true}");
         }
     });
     let env_name = "ORCH_TEST_HYDRO_E2E2_ENDPOINT";

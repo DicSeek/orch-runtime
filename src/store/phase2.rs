@@ -450,6 +450,30 @@ impl Store {
             .transpose()
     }
 
+    /// Pending manual retries must not release a lease, reset a running task or
+    /// change a finalization decision. A frozen write flag alone is normal here.
+    pub(crate) fn pending_cleanup_identity(&self, id: &str) -> Result<Option<String>, StoreError> {
+        if self.has_active_read_leases(id)? {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT r.git_identity FROM tasks t JOIN worktrees w ON w.task_id=t.id
+             JOIN repos r ON r.id=t.repo_id AND w.repo_id=t.repo_id
+             WHERE t.id=?1 AND t.finalize_state IN ('merged','discarded') AND t.validation_active=0
+               AND t.cleanup_state='cleanup_pending' AND w.cleanup_state='cleanup_pending'
+               AND (SELECT COUNT(*) FROM worktrees WHERE task_id=t.id)=1
+               AND NOT EXISTS(SELECT 1 FROM path_reservations WHERE task_id=t.id)
+               AND EXISTS(SELECT 1 FROM finalizations WHERE object_type='task' AND object_id=t.id
+                          AND phase=t.finalize_state AND cleanup_state='cleanup_pending')",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     pub(crate) fn pending_finalization_cleanups(
         &self,
     ) -> Result<Vec<(String, String)>, StoreError> {

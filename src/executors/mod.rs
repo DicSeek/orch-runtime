@@ -163,23 +163,29 @@ impl RealHealthChecker {
         }
     }
 
-    async fn check_hydrogen(&self) -> ChannelHealthStatus {
+    pub(crate) async fn check_hydrogen_at(&self, local_port: Option<u16>) -> ChannelHealthStatus {
         let hydro = &self.config.workers.hydrogen;
-        if let Some(bin) = &hydro.gemlatch_bin {
-            if resolve_executable(bin).is_none() {
-                return ChannelHealthStatus {
-                    worker: Worker::Hydrogen,
-                    available: false,
-                    breaker_state: "closed".to_owned(),
-                    open_until: None,
-                    consecutive_failures: 0,
-                    last_failure_class: Some(FailureClass::ConfigOrModelError),
-                    detail: Some("gemlatch_bin not found".to_owned()),
-                };
-            }
+        if hydro
+            .gemlatch_bin
+            .as_deref()
+            .and_then(resolve_executable)
+            .is_none()
+        {
+            return ChannelHealthStatus {
+                worker: Worker::Hydrogen,
+                available: false,
+                breaker_state: "closed".to_owned(),
+                open_until: None,
+                consecutive_failures: 0,
+                last_failure_class: Some(FailureClass::ConfigOrModelError),
+                detail: Some("gemlatch_bin not found".to_owned()),
+            };
         }
 
-        let Some(port) = resolve_loopback_port(&hydro.gateway_endpoint_env) else {
+        let Some(port) = local_port
+            .or_else(|| resolve_loopback_port(&hydro.gateway_endpoint_env))
+            .filter(|v| *v > 0)
+        else {
             return ChannelHealthStatus {
                 worker: Worker::Hydrogen,
                 available: false,
@@ -221,7 +227,7 @@ impl HealthChecker for RealHealthChecker {
         Box::pin(async move {
             let status = match worker {
                 Worker::Sol => self.check_sol().await,
-                Worker::Hydrogen => self.check_hydrogen().await,
+                Worker::Hydrogen => self.check_hydrogen_at(None).await,
             };
             self.apply_breaker_overlay(status)
         })
@@ -350,38 +356,72 @@ pub(crate) fn parse_loopback_port(raw: &str) -> Option<u16> {
     (port > 0).then_some(port)
 }
 
+fn validate_health(payload: &[u8]) -> Result<(), String> {
+    let split = payload
+        .windows(4)
+        .position(|x| x == b"\r\n\r\n")
+        .ok_or("malformed gateway response")?;
+    let header = std::str::from_utf8(&payload[..split]).map_err(|_| "invalid gateway header")?;
+    let mut status = header.lines().next().unwrap_or_default().split_whitespace();
+    if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) || status.next() != Some("200") {
+        return Err("gateway health status was not 200".into());
+    }
+    let raw = &payload[split + 4..];
+    let body: serde_json::Value = serde_json::from_slice(raw).map_err(|_| "invalid health JSON")?;
+    if body["status"] != "ok"
+        || body["delegate"] != true
+        || !body["lease_error"].is_null()
+        || body["managed_recovery"]["status"] == "blocked"
+        || body["snapshot_recovery"]["status"] == "blocked"
+    {
+        return Err("gateway delegation unavailable or recovery blocked".into());
+    }
+    Ok(())
+}
+
 async fn probe_loopback_health(port: u16, timeout: Duration) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-        let mut stream = TcpStream::connect_timeout(&addr, timeout)
-            .map_err(|_| "loopback /health connect failed".to_owned())?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+    tokio::time::timeout(
+        timeout,
+        tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            let mut stream = TcpStream::connect_timeout(&addr, timeout)
+                .map_err(|_| "loopback /health connect failed".to_owned())?;
+            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_write_timeout(Some(timeout));
 
-        let req =
-            format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|_| "loopback /health write failed".to_owned())?;
+            let req = format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            stream
+                .write_all(req.as_bytes())
+                .map_err(|_| "loopback /health write failed".to_owned())?;
 
-        let mut buf = [0u8; 512];
-        let n = stream
-            .read(&mut buf)
-            .map_err(|_| "loopback /health read failed".to_owned())?;
-
-        let head = String::from_utf8_lossy(&buf[..n]);
-        let status_line = head.lines().next().unwrap_or_default();
-        if status_line.contains(" 200 ")
-            || status_line.contains(" 204 ")
-            || status_line.ends_with(" 200")
-            || status_line.ends_with(" 204")
-        {
-            Ok(())
-        } else {
-            Err("loopback /health returned non-2xx status".to_owned())
-        }
-    })
+            let mut payload = Vec::new();
+            let mut buf = [0; 4096];
+            loop {
+                let remaining = timeout
+                    .checked_sub(started.elapsed())
+                    .ok_or("gateway health timed out")?;
+                stream
+                    .set_read_timeout(Some(remaining))
+                    .map_err(|_| "gateway health deadline")?;
+                let n = stream
+                    .read(&mut buf)
+                    .map_err(|_| "loopback /health read failed")?;
+                if n == 0 {
+                    break;
+                }
+                if payload.len() + n > 65536 {
+                    return Err("gateway health size limit".to_owned());
+                }
+                payload.extend_from_slice(&buf[..n]);
+            }
+            validate_health(&payload)
+        }),
+    )
     .await
+    .map_err(|_| "gateway health timed out")?
     .map_err(|_| "loopback /health probe task panicked".to_owned())?
 }
 
@@ -432,4 +472,26 @@ pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     s[..end].to_owned()
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::validate_health;
+    #[test]
+    fn only_valid_local_delegate_is_available() {
+        for (body, expected) in [
+            ("ok", false),
+            (r#"{"status":"ok","delegate":false}"#, false),
+            (
+                r#"{"status":"ok","delegate":true,"lease_error":"blocked"}"#,
+                false,
+            ),
+            (r#"{"status":"ok","delegate":true}"#, true),
+        ] {
+            assert_eq!(
+                validate_health(format!("HTTP/1.1 200 OK\r\n\r\n{body}").as_bytes()).is_ok(),
+                expected
+            );
+        }
+    }
 }

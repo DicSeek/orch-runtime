@@ -34,10 +34,21 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Parse and validate configuration without opening the ledger or contacting workers.
+    /// Probe the configured local reviewer without submitting any task.
+    CheckReviewer {
+        #[arg(long)]
+        config: PathBuf,
+        /// Override only the loopback port for shells outside the resident launcher.
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Validate configuration offline. The ledger is only opened with --check-ledger.
     CheckConfig {
         #[arg(long)]
         config: PathBuf,
+        /// Require an exact match with the existing ledger owner, read-only.
+        #[arg(long)]
+        check_ledger: bool,
     },
     /// Connect MCP stdio to the background scheduler.
     Serve {
@@ -74,7 +85,6 @@ pub enum Commands {
         #[arg(long)]
         resident: bool,
     },
-    /// Reconcile interrupted finalizations and verified cleanup records while stopped.
     /// Run preflight checks before promoting a repository's primary branch.
     Promote {
         repo_id: String,
@@ -90,6 +100,9 @@ pub enum Commands {
     Maintenance {
         #[arg(long)]
         config: PathBuf,
+        /// Retry only this finalized task's pending cleanup. Never run global recovery.
+        #[arg(long)]
+        cleanup_task: Option<String>,
     },
 }
 
@@ -115,14 +128,43 @@ pub struct RunArgs {
 
 pub async fn run_cli() -> ExitCode {
     match Cli::parse().command {
-        Commands::CheckConfig { config } => match Config::load(config) {
-            Ok(cfg) => {
-                println!(
-                    "{}",
-                    json!({"valid":true, "schema_version":cfg.schema_version,
+        Commands::CheckReviewer { config, port } => {
+            let Ok(cfg) = Config::load(&config) else {
+                println!("{}", json!({"available":false,"reason":"invalid_config"}));
+                return ExitCode::from(22);
+            };
+            let status = crate::executors::RealHealthChecker::new(cfg)
+                .check_hydrogen_at(port)
+                .await;
+            println!(
+                "{}",
+                json!({"available":status.available,"probe":"local_gateway","upstream_verified":false,"reason":status.last_failure_class,"detail":status.detail})
+            );
+            if status.available {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(10)
+            }
+        }
+        Commands::CheckConfig {
+            config,
+            check_ledger,
+        } => match crate::config::ConfigurationOwner::load(&config) {
+            Ok((cfg, owner)) => {
+                let mut summary = json!({"valid":true, "schema_version":cfg.schema_version,
                     "build": env!("ORCH_BUILD"), "second_review":cfg.runtime.second_review,
-                    "registered_repositories": cfg.repos.len()})
-                );
+                    "registered_repositories": cfg.repos.len()});
+                if check_ledger {
+                    let matched = Store::open_readonly(&cfg.runtime.db_path)
+                        .and_then(|store| store.require_configuration(&owner))
+                        .is_ok();
+                    summary["ledger_match"] = json!(matched);
+                    if !matched {
+                        println!("{summary}");
+                        return ExitCode::from(10);
+                    }
+                }
+                println!("{summary}");
                 ExitCode::SUCCESS
             }
             // A TOML parser error can contain source lines from private configuration.
@@ -158,7 +200,24 @@ pub async fn run_cli() -> ExitCode {
                 Err(err) => stderr_error(err.code(), err),
             }
         }
-        Commands::Maintenance { config } => match runtime::run_maintenance(&config).await {
+        Commands::Maintenance {
+            config,
+            cleanup_task: Some(id),
+        } => match runtime::retry_task_cleanup(&config, &id).await {
+            Ok(state) => {
+                println!("{}", json!({"cleanup_state": state.as_str()}));
+                if state == crate::domain::CleanupState::Removed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(10)
+                }
+            }
+            Err(err) => stderr_error(err.code(), err),
+        },
+        Commands::Maintenance {
+            config,
+            cleanup_task: None,
+        } => match runtime::run_maintenance(&config).await {
             Ok((recovery, reconciliation)) => {
                 println!(
                     "{}",

@@ -59,10 +59,30 @@ const UNITTEST: &str = r#"import os, sys, unittest
 if os.path.isdir('src'):
     sys.path.insert(0, os.path.abspath('src'))
 suite = unittest.defaultTestLoader.discover(sys.argv[1])
-result = unittest.TextTestRunner().run(suite)
+class Results(unittest.TextTestResult):
+    passed = 0
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.passed += 1
+result = unittest.TextTestRunner(resultclass=Results).run(suite)
 if not result.testsRun:
     sys.exit('No unittest cases collected. Configure pytest or register the project checks.')
+print('\nORCH_TESTS_PASSED=%d' % result.passed)
 sys.exit(0 if result.wasSuccessful() else 1)
+"#;
+
+const PYTEST: &str = r#"import os, sys, pytest
+if os.path.isdir('src'):
+    sys.path.insert(0, os.path.abspath('src'))
+class Results:
+    passed = 0
+    def pytest_runtest_logreport(self, report):
+        if report.when == 'call' and report.passed and not hasattr(report, 'wasxfail'):
+            self.passed += 1
+result = Results()
+code = pytest.main(['-q', '-p', 'no:cacheprovider'], plugins=[result])
+print('\nORCH_TESTS_PASSED=%d' % result.passed)
+sys.exit(code)
 "#;
 
 #[derive(Default)]
@@ -224,12 +244,7 @@ fn python_tests(plan: &mut Plan, root: &Path, cwd: &Path) -> Result<(), String> 
         }
     }
     if pytest {
-        plan.add(
-            "python_pytest",
-            cwd,
-            "python",
-            &["-B", "-m", "pytest", "-q", "-p", "no:cacheprovider"],
-        )?;
+        plan.add("python_pytest", cwd, "python", &["-B", "-c", PYTEST])?;
     } else if starts.is_empty() {
         plan.skip("python_tests");
     } else {

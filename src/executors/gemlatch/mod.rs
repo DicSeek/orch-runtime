@@ -148,14 +148,26 @@ impl GemLatchExecutor {
             }
         };
 
+        let (metered, retry) = if output.stdout_truncated {
+            (None, None)
+        } else {
+            receipt::metering(&output.stdout)
+        };
         if output.canceled || output.timed_out {
             if let Some(port) = port {
                 Self::best_effort_cancel(&gemlatch_bin, &workspace, port, &marker, cleanup).await;
             }
             return if output.canceled {
-                AttemptOutcome::canceled()
+                AttemptOutcome::Canceled {
+                    session_id: None,
+                    usage: metered,
+                }
             } else {
-                AttemptOutcome::timed_out()
+                AttemptOutcome::TimedOut {
+                    kind: None,
+                    session_id: None,
+                    usage: metered,
+                }
             };
         }
 
@@ -211,16 +223,23 @@ impl GemLatchExecutor {
                 diff_stats: None,
                 usage,
             },
-            GemLatchParsedOutcome::TimedOut => AttemptOutcome::timed_out(),
-            GemLatchParsedOutcome::Canceled => AttemptOutcome::canceled(),
+            GemLatchParsedOutcome::TimedOut => AttemptOutcome::TimedOut {
+                kind: None,
+                session_id: None,
+                usage: metered,
+            },
+            GemLatchParsedOutcome::Canceled => AttemptOutcome::Canceled {
+                session_id: None,
+                usage: metered,
+            },
             GemLatchParsedOutcome::Fault {
                 failure_class,
                 detail,
             } => AttemptOutcome::ChannelFault {
                 failure_class,
                 detail: sanitize_and_bound(&detail, &self.config, 2048),
-                retry_after_s: None,
-                usage: None,
+                retry_after_s: retry,
+                usage: metered,
             },
         }
     }
@@ -342,8 +361,13 @@ pub fn build_gemlatch_args(
         template.to_owned(),
         "--ui-mode".to_owned(),
         "task".to_owned(),
-        "--web-model".to_owned(),
-        "Hydrogen,Pro".to_owned(),
+        "--task-reasoning".to_owned(),
+        if template == "review" {
+            "deep"
+        } else {
+            "everyday"
+        }
+        .to_owned(),
         "--format".to_owned(),
         "json".to_owned(),
         "--max-acceptance-retries".to_owned(),

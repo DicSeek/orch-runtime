@@ -146,9 +146,13 @@ git -C C:\path\to\your-repo branch orch/integration HEAD
 ```powershell
 orch --version
 orch check-config --config .\orch.toml
+orch check-config --config .\orch.toml --check-ledger
+orch check-reviewer --config .\orch.toml --port 3006
 ```
 
-版本串包含包版本、源码指纹、目标平台和构建类型。`check-config` 使用调度器的配置解析器，返回生效的默认二审策略和注册仓库数量。它不打开台账，也不连接供应商。详见[验收、二审与记账说明](docs/runtime-quality.md)。
+版本串包含包版本、源码指纹、目标平台和构建类型。默认的 `check-config` 离线检查配置，返回生效的默认二审策略和注册仓库数量。追加 `--check-ledger` 可只读核对现有数据库的配置归属。`check-reviewer` 只探测本机网关，可省略示例端口并使用已配置的环境变量。详见[验收分级、二审与预算说明](docs/runtime-quality.md)。
+
+如需在调用前控制支出，可在私有配置中启用 `[runtime.budget]`。支持 Magpie 积分或美元，默认关闭。实际单次扣费可能超过预留额。启用前请核对[示例](orch.example.toml)中的计量来源和未知费用处理规则。
 
 ### CLI 派单与收集
 
@@ -183,7 +187,7 @@ orch scheduler --config orch.toml [--resident]
 ### 低风险自动合并与基线
 
 - 简报可用 `"auto_merge":"low_risk"` 或 CLI 的 `--auto-merge-low-risk` 显式启用自动合并。自动合并适用于目标为 `refs/heads/orch/integration` 的独立写任务。至多修改两个文件，新增行和删除行之和不超过 150，且 `allowed_globs` 必须明确覆盖所有变更。重命名检查源和目标路径。安全、鉴权、沙箱、CI、公共 API 或协议路径以及二进制或无法核实统计的变更须人工拍板。
-- 仓库至少配置一项检查。使用 `repo_id` 时，简报须选中仓库配置中的全部检查。所有检查须通过，且合并时在 detached worktree 复验。若触发二审，自动合并要求独立通道提供绑定冻结候选提交的 `pass` 审阅明确包含 `"blockers":[]`。集成引用必须未检出，并通过旧 OID 的 CAS。
+- 仓库至少配置一项检查。使用 `repo_id` 时，简报须选中仓库配置中的全部检查。候选和集成工作树的复验均须达到 A 级，含可核对的功能测试通过数。B、C 级保留人工决策，D 级验收失败。若触发二审，自动合并要求独立通道提供绑定冻结候选提交的 `pass` 审阅明确包含 `"blockers":[]`。集成引用必须未检出，并通过旧 OID 的 CAS。
 - 成功的收据包含 `auto_merged: true`、实际 `commit_sha`、`diff_stat` 和清理状态。风险门槛或 CAS 阻止自动合并时，收据附上 `auto_merge_block_reason` 并保留任务 worktree。自动合并的 CAS 始终基于任务原始基线。收集待拍板的写任务时，`decision_token` 绑定目标引用的当前 OID。读取目标失败时收集返回错误。若目标再次变化，请重新收集、审阅并显式调用 `task_finalize`；合并会在批准的目标上复验并做 CAS。DAG 的自动合并请求以 `graph_auto_merge_unsupported` 返回，保留图级令牌以供 `task_finalize`。
 - 在为写任务创建 worktree 前，若集成引用是仓库 `HEAD` 的严格祖先，运行时会对未检出的集成引用做 CAS 快进。收据中的 `baseline_status` 报告 `fast_forwarded`、`up_to_date`、`integration_ahead`、`diverged` 或其他基线结果。领先或分叉时从现有集成引用创建 worktree。DAG 的 `base_from` 节点继承父节点候选提交。
 
@@ -272,4 +276,4 @@ cargo build --release --locked
 - **受信本地环境**：已注册仓库的验收命令默认继承宿主环境变量，新增的临时 Python 和前端检查默认使用基础环境变量白名单。可通过 `acceptance_env_allowlist` 配置白名单；执行仍以当前用户权限运行。worktree 与 Job Object 提供工作区隔离和进程生命周期管理，不构成运行不受信代码的安全沙箱。
 - **大 diff 截断**：子进程 stdout/stderr 默认各最多保留 1 MiB。Git、验收和 worker 在检测到截断时会显式失败并记录完整性证据；需拆分任务或提高受控输出策略。
 - **可选通道的边界**：只读任务和异构二审需要 Hydrogen。普通改动可降级为 Sol 同通道复审并交由人工拍板。高风险任务的独立审阅不可用时，运行时阻止进入 `ready`。
-- **维护恢复**：停止实例后可运行 `orch maint --config <orch.toml>`，在同一配置所有权和数据库互斥锁下执行启动恢复、finalization 对账及受保护清理重试。
+- **维护恢复**　停止实例后可运行 `orch maint --config <orch.toml> --cleanup-task <id>`，仅重试指定已收尾任务的待清理工作树。省略 `--cleanup-task` 会执行全局启动恢复、finalization 对账及受保护清理重试。
