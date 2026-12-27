@@ -1613,7 +1613,7 @@ impl Store {
             .collect();
 
         let total_attempts = usage_coverage.total_attempts;
-        let ratio = |count| (total_attempts > 0).then(|| count as f64 / total_attempts as f64);
+        let ratio = |count| (total_attempts > 0).then_some(count as f64 / total_attempts as f64);
         let usage_coverage_ratio = ratio(usage_coverage.attempts_with_usage);
         usage_coverage.coverage_ratio = usage_coverage_ratio;
         usage_coverage.complete_token_coverage_ratio =
