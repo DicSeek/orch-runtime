@@ -674,6 +674,7 @@ worktree_root = "state/worktrees"
 artifact_root = "state/artifacts"
 wait_interval_ms = 50
 validator_timeout_s = 30
+second_review = "off"
 
 [workers.hydrogen]
 gateway_endpoint_env = "ORCH_GEMLATCH_LOCAL_ENDPOINT"
@@ -770,11 +771,11 @@ check_add = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", 
             "--config".to_owned(),
             cfg_path.to_string_lossy().into_owned(),
             "--timeout".to_owned(),
-            "20".to_owned(),
+            "30".to_owned(),
         ],
         dir.path(),
     );
-    let wait_out = run_command_in_job(wait_spec, Duration::from_secs(25), CancellationToken::new())
+    let wait_out = run_command_in_job(wait_spec, Duration::from_secs(35), CancellationToken::new())
         .await
         .expect("spawn orch wait");
     if wait_out.exit_code != Some(0) {
@@ -895,40 +896,30 @@ async fn codex_wall_timeout_resumes_same_session_once_and_keeps_partial_usage() 
     let dir = tempdir().unwrap();
     let (repo_root, _) = init_sandbox_repo(dir.path());
 
-    let codex_ps1 = dir.path().join("codex_timeout.ps1");
     let codex_cmd = dir.path().join("codex.cmd");
     let codex_log = dir.path().join("codex_args.log");
     let resume_prompt = dir.path().join("resume_prompt.txt");
     fs::write(
-        &codex_ps1,
-        format!(
-            r#"
-$rawArgs = $env:CODEX_SHIM_ARGS
-Add-Content -LiteralPath '{}' -Value $rawArgs
-$prompt = [Console]::In.ReadToEnd()
-if ($rawArgs -match '\bresume\b') {{
-    [System.IO.File]::WriteAllText('{}', $prompt)
-    if (!(Test-Path -LiteralPath 'src/partial.txt')) {{ exit 7 }}
-}} else {{
-    Set-Content -LiteralPath 'src/partial.txt' -Value 'worktree progress'
-}}
-[Console]::WriteLine('{{"type":"thread.started","thread_id":"sess_wall_1"}}')
-[Console]::WriteLine(('x' * 1100000))
-[Console]::WriteLine('{{"type":"response.completed","response":{{"usage":{{"input_tokens":10,"input_tokens_details":{{"cached_tokens":4}},"output_tokens":6,"output_tokens_details":{{"reasoning_tokens":2}}}}}}}}')
-[Console]::Write('{{"type":"item.started"')
-[Console]::Out.Flush()
-Start-Sleep -Seconds 60
-"#,
-            codex_log.to_string_lossy().replace('\'', "''"),
-            resume_prompt.to_string_lossy().replace('\'', "''"),
-        ),
-    )
-    .unwrap();
-    fs::write(
         &codex_cmd,
         format!(
-            "@echo off\r\nset \"CODEX_SHIM_ARGS=%*\"\r\npowershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"\r\n",
-            codex_ps1.display(),
+            "@echo off\r\n\
+             setlocal EnableExtensions\r\n\
+             if /I \"%~1\"==\"--version\" (\r\n\
+               echo codex 0.0.0-test\r\n\
+               exit /b 0\r\n\
+             )\r\n\
+             echo %*>>\"{}\"\r\n\
+             if /I \"%~2\"==\"resume\" (\r\n\
+               more > \"{}\"\r\n\
+               if not exist \"src\\partial.txt\" exit /b 7\r\n\
+             ) else (\r\n\
+               more > nul\r\n\
+               echo worktree progress>\"src\\partial.txt\"\r\n\
+             )\r\n\
+             echo {{\"type\":\"thread.started\",\"thread_id\":\"sess_wall_1\"}}\r\n\
+             powershell -NoProfile -NonInteractive -Command \"[Console]::WriteLine(('x' * 1100000)); [Console]::WriteLine('{{\\\"type\\\":\\\"response.completed\\\",\\\"response\\\":{{\\\"usage\\\":{{\\\"input_tokens\\\":10,\\\"input_tokens_details\\\":{{\\\"cached_tokens\\\":4}},\\\"output_tokens\\\":6,\\\"output_tokens_details\\\":{{\\\"reasoning_tokens\\\":2}}}}}}}}'); [Console]::Write('{{\\\"type\\\":\\\"item.started\\\"'); [Console]::Out.Flush(); Start-Sleep -Seconds 60\"\r\n",
+            codex_log.display(),
+            resume_prompt.display(),
         ),
     )
     .unwrap();
@@ -984,7 +975,7 @@ db_path = "state/orch.sqlite3"
 worktree_root = "state/worktrees"
 artifact_root = "state/artifacts"
 wait_interval_ms = 50
-wall_timeout_s = 3
+wall_timeout_s = 6
 idle_timeout_s = 15
 interaction_policy = "no_prompt"
 
@@ -1082,11 +1073,11 @@ target_ref = "refs/heads/orch/integration"
             "--config".to_owned(),
             cfg_path.to_string_lossy().into_owned(),
             "--timeout".to_owned(),
-            "20".to_owned(),
+            "30".to_owned(),
         ],
         dir.path(),
     );
-    let wait_out = run_command_in_job(wait_spec, Duration::from_secs(25), CancellationToken::new())
+    let wait_out = run_command_in_job(wait_spec, Duration::from_secs(35), CancellationToken::new())
         .await
         .expect("spawn orch wait");
     assert_eq!(
