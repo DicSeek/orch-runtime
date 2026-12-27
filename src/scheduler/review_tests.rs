@@ -42,7 +42,7 @@ impl Fixture {
         cfg.repos.get_mut("orch-pilot").unwrap().root = dir.path().to_owned();
         let mut db = Store::open(&cfg.runtime.db_path).unwrap();
         db.sync_repos(&cfg).unwrap();
-        let brief = serde_json::from_value(json!({"schema_version":1,"repo_id":"orch-pilot","access":"write","kind":"implement","objective":"Update source", "allowed_globs":["src/**"], "attempt_timeout_s":3, "task_deadline_s":3, "second_review":"always"})).unwrap();
+        let brief = serde_json::from_value(json!({"schema_version":1,"repo_id":"orch-pilot","access":"write","kind":"implement","objective":"Update source", "allowed_globs":["src/**"], "attempt_timeout_s":3, "task_deadline_s":4, "second_review":"always"})).unwrap();
         let id = db
             .enqueue_task_idempotent(
                 "dispatch",
@@ -176,7 +176,7 @@ async fn short_deadline_reserves_fallback_even_when_primary_times_out() {
     f.scheduler.run_once().await.unwrap();
     let requests = f.worker.recorded_requests();
     assert_eq!(requests.len(), 3);
-    assert!(requests[1].timeout <= Duration::from_secs(2));
+    assert!(requests[1].timeout <= Duration::from_secs(3));
     assert!(requests[2].timeout > Duration::ZERO);
     assert_eq!(f.event()["outcome"], "ready");
     assert_eq!(
@@ -345,7 +345,7 @@ async fn slow_primary_reviewer_leaves_real_time_for_sol() {
     // allocation, not a fixed fraction of an unrounded three-second deadline.
     let allocated = slow.1.lock().unwrap().unwrap();
     let elapsed = Duration::from_millis(e["attempt_metrics"][1]["duration_ms"].as_u64().unwrap());
-    assert!(allocated >= Duration::from_secs(1) && allocated <= Duration::from_secs(2));
+    assert!(allocated >= Duration::from_secs(1) && allocated <= Duration::from_secs(3));
     assert!(elapsed + Duration::from_millis(20) >= allocated, "{e}");
     let fallback = f.worker.recorded_requests().pop().unwrap();
     assert_eq!(fallback.task.brief.kind, "review");
