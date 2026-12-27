@@ -50,6 +50,16 @@ pub enum Commands {
         #[arg(long)]
         check_ledger: bool,
     },
+    /// Observe two heartbeats, scheduler identity, version and breaker state, read-only.
+    CheckRuntime {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Request a clean resident shutdown. Refuses active work.
+    StopIfIdle {
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Connect MCP stdio to the background scheduler.
     Serve {
         #[arg(long)]
@@ -126,8 +136,63 @@ pub struct RunArgs {
     repo_path: Option<PathBuf>,
 }
 
+fn extract_cli_config_and_mutating_flag() -> (Option<PathBuf>, bool) {
+    let mut args = std::env::args_os().skip(1);
+    let mut config_path: Option<PathBuf> = None;
+    let mut subcommand: Option<String> = None;
+    let mut has_submission_flag = false;
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
+        if subcommand.is_none() && !text.starts_with('-') {
+            subcommand = Some(text.into_owned());
+            continue;
+        }
+        if text == "--config" {
+            if let Some(val) = args.next() {
+                config_path = Some(PathBuf::from(val));
+            }
+        } else if let Some(rest) = text.strip_prefix("--config=") {
+            config_path = Some(PathBuf::from(rest));
+        } else if text == "--brief-file"
+            || text.starts_with("--brief-file=")
+            || text == "--graph-file"
+            || text.starts_with("--graph-file=")
+            || text == "--request-id"
+            || text.starts_with("--request-id=")
+        {
+            has_submission_flag = true;
+        }
+    }
+    let mutating = has_submission_flag
+        || matches!(subcommand.as_deref(), Some("run" | "promote" | "serve"))
+        || std::env::var_os(crate::diagnostics::ERROR_LOG_ENV).is_some_and(|v| !v.is_empty());
+    (config_path, mutating)
+}
+
 pub async fn run_cli() -> ExitCode {
-    match Cli::parse().command {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if err.use_stderr() {
+                let (cfg_path, mutating) = extract_cli_config_and_mutating_flag();
+                if mutating {
+                    crate::diagnostics::record_cli_error(
+                        cfg_path.as_deref(),
+                        "cli_args",
+                        "invalid_cli_args",
+                        &err.to_string(),
+                    );
+                }
+                let _ = err.print();
+                return ExitCode::from(2);
+            }
+            let _ = err.print();
+            return ExitCode::SUCCESS;
+        }
+    };
+    match cli.command {
+        Commands::CheckRuntime { config } => runtime_probe(&config, false).await,
+        Commands::StopIfIdle { config } => runtime_probe(&config, true).await,
         Commands::CheckReviewer { config, port } => {
             let Ok(cfg) = Config::load(&config) else {
                 println!("{}", json!({"available":false,"reason":"invalid_config"}));
@@ -155,13 +220,34 @@ pub async fn run_cli() -> ExitCode {
                     "build": env!("ORCH_BUILD"), "second_review":cfg.runtime.second_review,
                     "registered_repositories": cfg.repos.len()});
                 if check_ledger {
-                    let matched = Store::open_readonly(&cfg.runtime.db_path)
-                        .and_then(|store| store.require_configuration(&owner))
-                        .is_ok();
-                    summary["ledger_match"] = json!(matched);
-                    if !matched {
-                        println!("{summary}");
-                        return ExitCode::from(10);
+                    match Store::open_readonly(&cfg.runtime.db_path).and_then(|store| {
+                        store.require_configuration(&owner)?;
+                        store.runtime_failures()
+                    }) {
+                        Ok(failures) => {
+                            let panics =
+                                crate::diagnostics::read_panic_summary(&cfg.runtime.db_path, 5);
+                            let errors = crate::diagnostics::read_error_summary(
+                                &cfg.runtime.db_path,
+                                cfg.workers.hydrogen.gemlatch_bin.as_deref(),
+                                5,
+                            );
+                            summary["ledger_match"] = json!(true);
+                            summary["runtime_failures"] = json!(failures);
+                            summary["panic_count"] = json!(panics.count);
+                            summary["error_log_count"] = json!(errors.count);
+                            if !panics.recent.is_empty() {
+                                summary["recent_panics"] = json!(panics.recent);
+                            }
+                            if !errors.recent.is_empty() {
+                                summary["recent_errors"] = json!(errors.recent);
+                            }
+                        }
+                        Err(_) => {
+                            summary["ledger_match"] = json!(false);
+                            println!("{summary}");
+                            return ExitCode::from(10);
+                        }
                     }
                 }
                 println!("{summary}");
@@ -243,13 +329,40 @@ pub async fn run_cli() -> ExitCode {
     }
 }
 
+async fn runtime_probe(path: &Path, stop: bool) -> ExitCode {
+    match crate::online::observe(path, stop).await {
+        Ok(value) => {
+            println!("{value}");
+            if value["online"] == true || value["stopped"] == true {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(10)
+            }
+        }
+        Err(e) => {
+            let reason = match &e {
+                StoreError::InvalidQuery(s) if s == "busy" => "busy",
+                StoreError::InvalidQuery(_) => "invalid_config",
+                StoreError::ConfigurationMismatch(_) => "configuration_mismatch",
+                StoreError::SchedulerOffline => "scheduler_offline",
+                _ => "ledger_unavailable",
+            };
+            println!(
+                "{}",
+                json!({"online":false,"reason":reason,"upstream_verified":false})
+            );
+            ExitCode::from(10)
+        }
+    }
+}
+
 async fn run_serve(config: &Path) -> ExitCode {
     let client = match RuntimeClient::open(config, false) {
         Ok(client) => client,
-        Err(err) => return stderr_error(err.code(), err),
+        Err(err) => return logged_stderr_error(config, "serve_connect", err.code(), err),
     };
     if let Err(err) = client.ensure_online().await {
-        return stderr_error(err.code(), err);
+        return logged_stderr_error(config, "serve_connect", err.code(), err);
     }
     let client = std::sync::Arc::new(client);
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -328,20 +441,24 @@ fn read_submission(args: &RunArgs, request: Uuid) -> Result<Submission, String> 
 async fn run_submission(args: RunArgs) -> ExitCode {
     let request = match Uuid::parse_str(&args.request_id) {
         Ok(uuid) => uuid,
-        Err(err) => return stderr_error("invalid_request_id", err),
+        Err(err) => {
+            return logged_stderr_error(&args.config, "pre_enqueue", "invalid_request_id", err)
+        }
     };
     let submission = match read_submission(&args, request) {
         Ok(submission) => submission,
-        Err(err) => return stderr_error("validation_error", err),
+        Err(err) => {
+            return logged_stderr_error(&args.config, "pre_enqueue", "validation_error", err)
+        }
     };
     let client = match RuntimeClient::open(&args.config, false) {
         Ok(client) => client,
-        Err(err) => return stderr_error(err.code(), err),
+        Err(err) => return logged_stderr_error(&args.config, "pre_enqueue", err.code(), err),
     };
     let request_id = request.to_string();
     let (id, id_field) = loop {
         if let Err(err) = client.ensure_online().await {
-            return stderr_error(err.code(), err);
+            return logged_stderr_error(&args.config, "pre_enqueue", err.code(), err);
         }
         let enqueued = match &submission {
             Submission::Task(brief) => {
@@ -359,16 +476,25 @@ async fn run_submission(args: RunArgs) -> ExitCode {
             Err(StoreError::SchedulerOffline) => continue,
             Err(err @ StoreError::ConfigurationMismatch(_)) => {
                 let err = RuntimeError::from(err);
-                return stderr_error(err.code(), err);
+                return logged_stderr_error(&args.config, "pre_enqueue", err.code(), err);
             }
-            Err(err @ StoreError::UnknownRepo(_)) => return stderr_error("unknown_repo", err),
+            Err(err @ StoreError::UnknownRepo(_)) => {
+                return logged_stderr_error(&args.config, "pre_enqueue", "unknown_repo", err)
+            }
             Err(err @ StoreError::IdempotencyConflict { .. }) => {
-                return stderr_error("idempotency_conflict", err)
+                return logged_stderr_error(
+                    &args.config,
+                    "pre_enqueue",
+                    "idempotency_conflict",
+                    err,
+                )
             }
             Err(err @ (StoreError::Validation(_) | StoreError::InvalidRepository(_))) => {
-                return stderr_error("validation_error", err)
+                return logged_stderr_error(&args.config, "pre_enqueue", "validation_error", err)
             }
-            Err(err) => return stderr_error("enqueue_failed", err),
+            Err(err) => {
+                return logged_stderr_error(&args.config, "pre_enqueue", "enqueue_failed", err)
+            }
         }
     };
     if let Err(err) = write_line(&format!(
@@ -567,7 +693,7 @@ async fn run_promote(
 ) -> ExitCode {
     let uuid = match promote::parse_request_id(&request_id) {
         Ok(uuid) => uuid,
-        Err(err) => return stderr_error(err.code(), err),
+        Err(err) => return logged_stderr_error(&config_path, "promote", err.code(), err),
     };
     match promote::promote(&config_path, &repo_id, uuid).await {
         Ok(outcome) => {
@@ -604,8 +730,19 @@ async fn run_promote(
             };
             write_result(exit, &line)
         }
-        Err(err) => stderr_error(err.code(), err),
+        Err(err) => logged_stderr_error(&config_path, "promote", err.code(), err),
     }
+}
+
+fn logged_stderr_error(
+    config_path: &Path,
+    stage: &str,
+    code: &str,
+    err: impl ToString,
+) -> ExitCode {
+    let msg = err.to_string();
+    crate::diagnostics::record_cli_error(Some(config_path), stage, code, &msg);
+    stderr_error(code, msg)
 }
 
 fn stderr_error(code: &str, err: impl ToString) -> ExitCode {

@@ -848,7 +848,9 @@ impl Scheduler {
                         idle_since = None;
                     }
                 }
-                let _ = store.set_heartbeat("running", now);
+                if !store.tick_online(now)? {
+                    break;
+                }
                 let expired = store.timeout_expired_graphs(now)?;
                 let claimed = if sol_free > 0 || hyd_free > 0 {
                     store.claim_runnable_tasks(now, defaults, sol_free, hyd_free)?

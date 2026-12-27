@@ -288,6 +288,8 @@ pub struct RepoRecord {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct HeartbeatState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<crate::online::SchedulerIdentity>,
     pub status: String,
     pub updated_at: DateTime<Utc>,
 }
@@ -557,6 +559,19 @@ impl Store {
             conn,
             readonly: false,
             terminal_events: Some(TerminalEventLog::new(path.with_file_name("events.jsonl"))),
+            client_configuration: None,
+        })
+    }
+
+    /// Open only a pre-existing database. Administrative operations never migrate it.
+    pub(crate) fn open_existing(path: &Path) -> Result<Self, StoreError> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        check_schema_version(&conn)?;
+        conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")?;
+        Ok(Self {
+            conn,
+            readonly: false,
+            terminal_events: None,
             client_configuration: None,
         })
     }
@@ -1828,7 +1843,7 @@ impl Store {
 
     pub fn observe<T, E: std::fmt::Display>(&mut self, result: Result<T, E>, operation: &str) {
         if let Err(err) = result {
-            let detail = crate::executors::sanitize_diagnostic(&err.to_string(), 2000);
+            let detail = crate::diagnostics::redact_diagnostic_text(&err.to_string(), 2000);
             tracing::error!(operation, error = %detail, "runtime operation failed; retry may be required");
             let key = format!("failure:{operation}");
             let previous = self
@@ -1851,6 +1866,54 @@ impl Store {
                 tracing::error!(error = %err, operation, "failed to clear recovered runtime failure");
             }
         }
+    }
+
+    pub fn runtime_failures(&self) -> Result<Vec<serde_json::Value>, StoreError> {
+        let rows = self.list_runtime_kv_prefix("failure:")?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (key, raw) in rows {
+            let fallback_op = key.strip_prefix("failure:").unwrap_or(&key);
+            let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok();
+            if let Some(obj) = parsed.as_ref().and_then(serde_json::Value::as_object) {
+                let op = obj
+                    .get("operation")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(fallback_op);
+                let reason = obj
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|s| crate::diagnostics::redact_diagnostic_text(s, 500))
+                    .unwrap_or_default();
+                let count = obj
+                    .get("count")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1);
+                let last_failed_at = obj
+                    .get("last_failed_at")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                let retry_required = obj
+                    .get("retry_required")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                out.push(serde_json::json!({
+                    "operation": op,
+                    "reason": reason,
+                    "count": count,
+                    "last_failed_at": last_failed_at,
+                    "retry_required": retry_required,
+                }));
+            } else {
+                out.push(serde_json::json!({
+                    "operation": fallback_op,
+                    "reason": "corrupt_failure_record",
+                    "count": 1,
+                    "last_failed_at": serde_json::Value::Null,
+                    "retry_required": true,
+                }));
+            }
+        }
+        Ok(out)
     }
 
     pub fn record_finalize_diagnostic(&mut self, id: &str, reason: &str) -> Result<(), StoreError> {

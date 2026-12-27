@@ -72,6 +72,9 @@ impl RuntimeClient {
         }
         let mut store = Store::open(&config.runtime.db_path)?;
         store.validate_configuration(&config, &owner)?;
+        if !require_existing_db {
+            crate::diagnostics::bind_panic_log(&config.runtime.db_path);
+        }
         store.bind_client_configuration(owner.clone());
         Ok(Self {
             config,
@@ -216,9 +219,11 @@ pub(crate) async fn run_scheduler(path: &Path, resident: bool) -> Result<(), Run
     };
     let mut store = Store::open(&config.runtime.db_path)?;
     store.validate_configuration(&config, &owner)?;
+    crate::diagnostics::bind_panic_log(&config.runtime.db_path);
     let identities = submission::registered_repo_identities(&config).await;
     require_current_file(path, &owner)?;
     store.sync_repos_with_identities(&config, &identities, Some(&owner))?;
+    let _ = crate::online::OWNER.set(crate::online::SchedulerIdentity::current(resident)?);
     let recovery = store.recover_on_startup(Utc::now())?;
     let reconciliation = git::reconcile_finalizations(&mut store, &config).await?;
     tracing::info!(?recovery, ?reconciliation, "startup recovery completed");
@@ -275,6 +280,7 @@ pub(crate) async fn run_maintenance(
     let _guard = SingleInstanceGuard::acquire(&config.runtime.db_path)?;
     let mut store = Store::open(&config.runtime.db_path)?;
     store.validate_configuration(&config, &owner)?;
+    crate::diagnostics::bind_panic_log(&config.runtime.db_path);
     require_current_file(path, &owner)?;
     let identities = submission::registered_repo_identities(&config).await;
     store.sync_repos_with_identities(&config, &identities, Some(&owner))?;
@@ -299,6 +305,7 @@ pub(crate) async fn retry_task_cleanup(
     let _guard = SingleInstanceGuard::acquire(&config.runtime.db_path)?;
     let mut store = Store::open(&config.runtime.db_path)?;
     store.require_configuration(&owner)?;
+    crate::diagnostics::bind_panic_log(&config.runtime.db_path);
     require_current_file(path, &owner)?;
     Ok(git::retry_task_cleanup(&mut store, &config, id).await?)
 }

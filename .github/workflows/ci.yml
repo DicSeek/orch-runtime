@@ -9,13 +9,21 @@ permissions:
   contents: read
 
 jobs:
+  msrv:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - name: Check minimum supported Rust
+        run: cargo check --workspace --all-targets --locked
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install stable Rust and linters
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup override set stable
       - uses: Swatinem/rust-cache@v2
       - name: Configure test Git identity
         shell: pwsh
@@ -30,9 +38,3 @@ jobs:
         run: cargo test --all-targets --locked -- --include-ignored
       - name: Release build
         run: cargo build --release --locked
-      - name: Test summary
-        shell: pwsh
-        run: |
-          $summary = cargo test --all-targets --locked -- --list 2>&1
-          $count = ($summary | Select-String -Pattern ': test$|: benchmark$').Count
-          "Discovered tests: $count"

@@ -134,7 +134,13 @@ impl GemLatchExecutor {
         if let Some(port) = port {
             args.extend(["--port".into(), port.to_string()]);
         }
-        let spec = build_command_spec(&gemlatch_bin, &args, &workspace);
+        let mut spec = build_command_spec(&gemlatch_bin, &args, &workspace);
+        spec.env.insert(
+            crate::diagnostics::ERROR_LOG_ENV.to_owned(),
+            crate::diagnostics::error_log_path(&self.config.runtime.db_path)
+                .to_string_lossy()
+                .into_owned(),
+        );
 
         let output = match run_command_in_job(spec, req.timeout, req.cancel.clone()).await {
             Ok(out) => out,

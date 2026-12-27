@@ -353,10 +353,24 @@ impl McpServer {
         Ok(outcome)
     }
 
+    fn record_pre_enqueue_error(&self, code: &str, detail: &str) {
+        crate::diagnostics::record_db_error(
+            &self.scheduler.config().runtime.db_path,
+            "orch-mcp",
+            "pre_enqueue",
+            code,
+            detail,
+        );
+    }
+
     async fn tool_dispatch(&self, args: Value) -> Value {
         let parsed: DispatchArgs = match serde_json::from_value(args) {
             Ok(v) => v,
-            Err(err) => return tool_err("invalid_arguments", &err.to_string()),
+            Err(err) => {
+                let msg = err.to_string();
+                self.record_pre_enqueue_error("invalid_arguments", &msg);
+                return tool_err("invalid_arguments", &msg);
+            }
         };
 
         let outcome = submission::enqueue_task(
@@ -379,35 +393,52 @@ impl McpServer {
                     "deduplicated": enqueued.replayed
                 }))
             }
-            Err(StoreError::IdempotencyConflict { .. }) => tool_err(
-                "idempotency_conflict",
-                "request_id already used with different payload",
-            ),
+            Err(StoreError::IdempotencyConflict { .. }) => {
+                let msg = "request_id already used with different payload";
+                self.record_pre_enqueue_error("idempotency_conflict", msg);
+                tool_err("idempotency_conflict", msg)
+            }
             Err(StoreError::UnknownRepo(repo)) => {
-                tool_err("unknown_repo", &format!("unknown repository: {repo}"))
+                let msg = format!("unknown repository: {repo}");
+                self.record_pre_enqueue_error("unknown_repo", &msg);
+                tool_err("unknown_repo", &msg)
             }
             Err(err @ (StoreError::Validation(_) | StoreError::InvalidRepository(_))) => {
-                tool_err("validation_error", &err.to_string())
+                let msg = err.to_string();
+                self.record_pre_enqueue_error("validation_error", &msg);
+                tool_err("validation_error", &msg)
             }
             Err(StoreError::PathConflict {
                 conflicting_id,
                 overlap_rule,
-            }) => tool_err_with_details(
-                "path_conflict",
-                &format!("path conflict with {conflicting_id} on {overlap_rule}"),
-                json!({
-                    "conflicting_task_id": conflicting_id,
-                    "overlap_rule": overlap_rule,
-                }),
-            ),
-            Err(err) => tool_err("store_error", &err.to_string()),
+            }) => {
+                let msg = format!("path conflict with {conflicting_id} on {overlap_rule}");
+                self.record_pre_enqueue_error("path_conflict", &msg);
+                tool_err_with_details(
+                    "path_conflict",
+                    &msg,
+                    json!({
+                        "conflicting_task_id": conflicting_id,
+                        "overlap_rule": overlap_rule,
+                    }),
+                )
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.record_pre_enqueue_error("store_error", &msg);
+                tool_err("store_error", &msg)
+            }
         }
     }
 
     fn tool_dispatch_graph(&self, args: Value) -> Value {
         let wire: GraphDispatchArgs = match serde_json::from_value(args) {
             Ok(v) => v,
-            Err(err) => return tool_err("invalid_arguments", &err.to_string()),
+            Err(err) => {
+                let msg = err.to_string();
+                self.record_pre_enqueue_error("invalid_arguments", &msg);
+                return tool_err("invalid_arguments", &msg);
+            }
         };
         let request_id = wire.request_id.clone();
         let parsed = GraphSpec {
@@ -439,26 +470,41 @@ impl McpServer {
                     "deduplicated": enqueued.deduplicated
                 }))
             }
-            Err(StoreError::IdempotencyConflict { .. }) => tool_err(
-                "idempotency_conflict",
-                "request_id already used with different payload",
-            ),
+            Err(StoreError::IdempotencyConflict { .. }) => {
+                let msg = "request_id already used with different payload";
+                self.record_pre_enqueue_error("idempotency_conflict", msg);
+                tool_err("idempotency_conflict", msg)
+            }
             Err(StoreError::UnknownRepo(repo)) => {
-                tool_err("unknown_repo", &format!("unknown repository: {repo}"))
+                let msg = format!("unknown repository: {repo}");
+                self.record_pre_enqueue_error("unknown_repo", &msg);
+                tool_err("unknown_repo", &msg)
             }
             Err(StoreError::PathConflict {
                 conflicting_id,
                 overlap_rule,
-            }) => tool_err_with_details(
-                "path_conflict",
-                &format!("path conflict involving {conflicting_id} on {overlap_rule}"),
-                json!({
-                    "conflicting_id": conflicting_id,
-                    "overlap_rule": overlap_rule,
-                }),
-            ),
-            Err(StoreError::Validation(err)) => tool_err("validation_error", &err.to_string()),
-            Err(err) => tool_err("store_error", &err.to_string()),
+            }) => {
+                let msg = format!("path conflict involving {conflicting_id} on {overlap_rule}");
+                self.record_pre_enqueue_error("path_conflict", &msg);
+                tool_err_with_details(
+                    "path_conflict",
+                    &msg,
+                    json!({
+                        "conflicting_id": conflicting_id,
+                        "overlap_rule": overlap_rule,
+                    }),
+                )
+            }
+            Err(StoreError::Validation(err)) => {
+                let msg = err.to_string();
+                self.record_pre_enqueue_error("validation_error", &msg);
+                tool_err("validation_error", &msg)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.record_pre_enqueue_error("store_error", &msg);
+                tool_err("store_error", &msg)
+            }
         }
     }
 

@@ -18,7 +18,7 @@ impl HeartbeatState {
     }
 
     pub(crate) fn is_stale(&self) -> bool {
-        (Utc::now() - self.updated_at).num_seconds() > 30
+        !(-1000..=30_000).contains(&(Utc::now() - self.updated_at).num_milliseconds())
     }
 }
 
@@ -151,6 +151,7 @@ pub(super) fn write_heartbeat(
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
     let value = serde_json::to_string(&HeartbeatState {
+        process: crate::online::OWNER.get().cloned(),
         status: status.to_owned(),
         updated_at: now,
     })?;
@@ -654,6 +655,45 @@ impl Store {
 
     pub(crate) fn runtime_has_work(&self) -> Result<bool, StoreError> {
         runtime_has_work(&self.conn)
+    }
+
+    pub(crate) fn request_idle_stop(
+        &mut self,
+        owner: &ConfigurationOwner,
+        expected: &HeartbeatState,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_configuration(&tx, owner)?;
+        let mut hb = read_heartbeat(&tx)?.ok_or(StoreError::SchedulerOffline)?;
+        if hb.process != expected.process || !hb.is_online() {
+            return Err(StoreError::SchedulerOffline);
+        }
+        if runtime_has_work(&tx)? || tx.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE status='active') OR EXISTS(SELECT 1 FROM tasks WHERE finalize_state='merging' OR validation_active<>0) OR EXISTS(SELECT 1 FROM graphs WHERE finalize_state='merging')",[],|r|r.get::<_,bool>(0))? {
+            return Err(StoreError::InvalidQuery("busy".into()));
+        }
+        hb.status = "stopping".into();
+        tx.execute(
+            "UPDATE runtime_state SET value=?1,updated_at=?2 WHERE key='scheduler_heartbeat'",
+            params![serde_json::to_string(&hb)?, format_utc(Utc::now())],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn tick_online(&mut self, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if read_heartbeat(&tx)?.is_some_and(|hb| {
+            hb.status == "stopping" && hb.process.as_ref() == crate::online::OWNER.get()
+        }) {
+            return Ok(false);
+        }
+        write_heartbeat(&tx, "running", now)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub(crate) fn stop_if_idle(&mut self) -> Result<bool, StoreError> {
