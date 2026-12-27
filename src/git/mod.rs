@@ -2215,9 +2215,13 @@ pub(crate) async fn retry_task_cleanup(
         return Ok(pending);
     };
     let (branch, path) = task_worktree_location(&config.runtime.worktree_root, id)?;
-    if branch != wt.branch_name
-        || normalize_cmp_path(&path) != normalize_cmp_path(Path::new(&wt.root_path))
-    {
+    let recorded_path = Path::new(&wt.root_path);
+    let same_worktree_path = normalize_cmp_path(&path) == normalize_cmp_path(recorded_path)
+        || crate::platform::canonicalize_existing_prefix(&path)
+            .ok()
+            .zip(crate::platform::canonicalize_existing_prefix(recorded_path).ok())
+            .is_some_and(|(a, b)| normalize_cmp_path(&a) == normalize_cmp_path(&b));
+    if branch != wt.branch_name || !same_worktree_path {
         return Ok(pending);
     }
     let repo = store.resolve_repo_config(&task.repo_id)?;

@@ -61,6 +61,28 @@ pub(crate) fn path_identity(path: &Path) -> String {
     }
 }
 
+pub(crate) fn canonicalize_existing_prefix(path: &Path) -> io::Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    if let Ok(canon) = fs::canonicalize(&abs) {
+        return Ok(canon);
+    }
+    let mut missing = Vec::new();
+    let mut cur = abs.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing.push(name.to_os_string());
+        }
+        cur = parent;
+        if let Ok(mut canon) = fs::canonicalize(cur) {
+            for part in missing.iter().rev() {
+                canon.push(part);
+            }
+            return Ok(canon);
+        }
+    }
+    Ok(abs.components().collect())
+}
+
 #[cfg(windows)]
 pub(crate) fn directory_identity(path: &Path) -> io::Result<String> {
     use std::os::windows::{
@@ -307,12 +329,7 @@ mod win32 {
     impl SingleInstanceGuard {
         pub fn acquire(db_path: &Path) -> Result<Self, PlatformError> {
             let abs = std::path::absolute(db_path)?;
-            let canonical = fs::canonicalize(&abs)
-                .or_else(|_| {
-                    let parent = abs.parent().unwrap_or(&abs);
-                    fs::canonicalize(parent).map(|p| p.join(abs.file_name().unwrap_or_default()))
-                })
-                .unwrap_or_else(|_| abs.components().collect());
+            let canonical = canonicalize_existing_prefix(&abs)?;
             let normalized = path_identity(&canonical);
             let digest = hex::encode(Sha256::digest(normalized.as_bytes()));
             let mutex_name = format!("Local\\OrchRuntime_{digest}");
@@ -1301,5 +1318,46 @@ mod tests {
         .expect("run command");
         assert_eq!(output.timeout_kind, Some(CommandTimeout::Idle));
         assert!(output.timed_out);
+    }
+
+    #[test]
+    fn single_instance_guard_matches_across_missing_nested_dirs_and_created_db() {
+        use std::{
+            ffi::OsString,
+            os::windows::ffi::{OsStrExt, OsStringExt},
+        };
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_root = dir.path().join("long_account_name_directory");
+        fs::create_dir_all(&real_root).expect("create real root");
+
+        let wide: Vec<u16> = real_root
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut buf = vec![0u16; 32768];
+        let len = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+        let short_or_alt_root = if len > 0 && (len as usize) < buf.len() {
+            PathBuf::from(OsString::from_wide(&buf[..len as usize]))
+        } else {
+            real_root.clone()
+        };
+
+        let pre_create_db = short_or_alt_root.join("state").join("orch.sqlite3");
+        let _guard = SingleInstanceGuard::acquire(&pre_create_db).expect("first acquire");
+
+        fs::create_dir_all(real_root.join("state")).expect("create state dir");
+        fs::write(real_root.join("state").join("orch.sqlite3"), b"").expect("create db file");
+
+        let post_create_db = real_root.join("state").join("orch.sqlite3");
+        assert!(
+            matches!(
+                SingleInstanceGuard::acquire(&post_create_db),
+                Err(PlatformError::AlreadyRunning { .. })
+            ),
+            "mutex identity must match before and after nested state directory creation"
+        );
     }
 }
