@@ -1921,21 +1921,23 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE tasks SET reason_code = ?2 WHERE id = ?1",
+        let c1 = tx.execute(
+            "UPDATE tasks SET reason_code = ?2 WHERE id = ?1 AND reason_code != ?2",
             params![id, reason],
         )?;
-        tx.execute(
-            "UPDATE graphs SET reason_code = ?2 WHERE id = ?1",
+        let c2 = tx.execute(
+            "UPDATE graphs SET reason_code = ?2 WHERE id = ?1 AND reason_code != ?2",
             params![id, reason],
         )?;
-        tx.execute(
-            "UPDATE finalizations SET reason_code = ?2 WHERE object_id = ?1 AND phase = 'merging'",
+        let c3 = tx.execute(
+            "UPDATE finalizations SET reason_code = ?2 WHERE object_id = ?1 AND phase = 'merging' AND COALESCE(reason_code, '') != ?2",
             params![id, reason],
         )?;
-        tx.execute("INSERT INTO events(object_type,object_id,event_type,payload_json,occurred_at)
-            VALUES(CASE WHEN EXISTS(SELECT 1 FROM graphs WHERE id=?1) THEN 'graph' ELSE 'task' END,?1,'finalize_diagnostic',?2,?3)",
-            params![id,serde_json::json!({"reason_code":reason}).to_string(),format_utc(Utc::now())])?;
+        if c1 + c2 + c3 > 0 {
+            tx.execute("INSERT INTO events(object_type,object_id,event_type,payload_json,occurred_at)
+                VALUES(CASE WHEN EXISTS(SELECT 1 FROM graphs WHERE id=?1) THEN 'graph' ELSE 'task' END,?1,'finalize_diagnostic',?2,?3)",
+                params![id,serde_json::json!({"reason_code":reason}).to_string(),format_utc(Utc::now())])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -3128,6 +3130,7 @@ impl Store {
             "UPDATE tasks
              SET finalize_state = ?1,
                  cleanup_state = ?2,
+                 reason_code = ?5,
                  updated_at = ?3,
                  auto_merge_block_reason = CASE
                      WHEN auto_merge_state = 'pending' AND execution_state = 'ready' AND ?1 = 'pending'
@@ -3389,7 +3392,7 @@ impl Store {
         tx.execute(
             "UPDATE graphs
              SET finalize_state = ?1,
-                 reason_code = CASE WHEN ?1 = 'pending' THEN reason_code ELSE ?2 END,
+                 reason_code = ?2,
                  updated_at = ?3
              WHERE id = ?4",
             params![to_finalize.as_str(), reason_code, now_str, graph_id],
