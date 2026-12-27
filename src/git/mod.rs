@@ -610,12 +610,25 @@ async fn remove_owned_worktree(
     )
     .await?;
     let entries = std::str::from_utf8(&entries).map_err(|_| invalid_path())?;
+    let canonical_identity = fs::canonicalize(worktree_path)
+        .ok()
+        .map(|p| normalize_cmp_path(&p));
     let mut matching = entries.split("\0\0").enumerate().filter(|(_, entry)| {
         entry
             .split('\0')
             .next()
             .and_then(|line| line.strip_prefix("worktree "))
-            .is_some_and(|path| normalize_cmp_path(Path::new(path)) == path_identity)
+            .is_some_and(|path| {
+                let raw_p = Path::new(path);
+                let norm = normalize_cmp_path(raw_p);
+                norm == path_identity
+                    || canonical_identity.as_deref().is_some_and(|canon| {
+                        norm == canon
+                            || fs::canonicalize(raw_p)
+                                .ok()
+                                .is_some_and(|cp| normalize_cmp_path(&cp) == canon)
+                    })
+            })
     });
     let git_file = worktree_path.join(".git");
     let mut expected_oid = evidence
